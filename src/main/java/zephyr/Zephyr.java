@@ -202,10 +202,26 @@ public final class Zephyr {
         Graphics2D graphics = frame.createGraphics();
         try {
             new Renderer(world, 16.5, 12.0, 16.5, 0.6, -0.12, 0.25, 0, new Color[8],
-                    List.of(), List.of(), 800, 600).draw(graphics);
+                    List.of(new PlayerState(7, "TestPlayer", 16.5, 12.0, 20.0, 0, 0)),
+                    List.of(), 800, 600).draw(graphics);
         } finally {
             graphics.dispose();
         }
+        BufferedImage emptyFrame = new BufferedImage(800, 600, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D emptyGraphics = emptyFrame.createGraphics();
+        try {
+            new Renderer(world, 16.5, 12.0, 16.5, 0.6, -0.12, 0.25, 0, new Color[8],
+                    List.of(), List.of(), 800, 600).draw(emptyGraphics);
+        } finally {
+            emptyGraphics.dispose();
+        }
+        int avatarPixels = 0;
+        for (int py = 0; py < frame.getHeight(); py++) {
+            for (int px = 0; px < frame.getWidth(); px++) {
+                if (frame.getRGB(px, py) != emptyFrame.getRGB(px, py)) avatarPixels++;
+            }
+        }
+        check(avatarPixels > 20, "world renderer draws remote player avatars");
         int terrainPixels = 0;
         for (int py = 0; py < frame.getHeight(); py++) {
             for (int px = 0; px < frame.getWidth(); px++) {
@@ -898,11 +914,15 @@ public final class Zephyr {
                                     PlayerListEntry listEntry = playerList.get(id);
                                     String displayName = listEntry == null ? name : listEntry.displayName();
                                     PlayerState player = new PlayerState(id, displayName, bx / 32.0,
-                                            (by - 51) / 32.0, bz / 32.0);
+                                            (by - 51) / 32.0, bz / 32.0,
+                                            playerYaw * Math.PI * 2.0 / 256.0,
+                                            playerPitch * Math.PI * 2.0 / 256.0);
                                     if (id == 255) {
                                         x = player.x;
                                         y = player.y;
                                         z = player.z;
+                                        yaw = player.yaw;
+                                        pitch = player.pitch;
                                         onlinePositionReady = true;
                                     } else {
                                         players.put(id, player);
@@ -1033,10 +1053,16 @@ public final class Zephyr {
                                         }
                                     } else {
                                         PlayerState player = players.get(id);
-                                        if (player != null && hasPosition) {
-                                            player.x = relative ? player.x + bx / 32.0 : bx / 32.0;
-                                            player.y = relative ? player.y + by / 32.0 : (by - 51) / 32.0;
-                                            player.z = relative ? player.z + bz / 32.0 : bz / 32.0;
+                                        if (player != null) {
+                                            if (hasPosition) {
+                                                player.x = relative ? player.x + bx / 32.0 : bx / 32.0;
+                                                player.y = relative ? player.y + by / 32.0 : (by - 51) / 32.0;
+                                                player.z = relative ? player.z + bz / 32.0 : bz / 32.0;
+                                            }
+                                            if (hasOrientation) {
+                                                player.yaw = playerYaw * Math.PI * 2.0 / 256.0;
+                                                player.pitch = playerPitch * Math.PI * 2.0 / 256.0;
+                                            }
                                         }
                                     }
                                 });
@@ -1770,18 +1796,85 @@ public final class Zephyr {
         private void drawPlayers(Graphics2D g) {
             for (PlayerState player : players) {
                 double dx = player.x - cameraX;
-                double dy = player.y + 1.6 - cameraY;
+                double dy = player.y + 0.9 - cameraY;
                 double dz = player.z - cameraZ;
                 if (dx * dx + dy * dy + dz * dz > 1600) continue;
-                Point2D.Double[] projected = project(player.x, player.y + 1.6, player.z);
+                List<PlayerFace> faces = new ArrayList<>();
+                Color shirt = Color.getHSBColor((player.id * 0.61803398875f) % 1.0f, 0.58f, 0.82f);
+                Color pants = new Color(65, 77, 132);
+                Color skin = new Color(224, 179, 139);
+                addPlayerCuboid(faces, player, -0.21, 0.0, -0.12, -0.02, 0.65, 0.12, pants, 0);
+                addPlayerCuboid(faces, player, 0.02, 0.0, -0.12, 0.21, 0.65, 0.12, pants, 0);
+                addPlayerCuboid(faces, player, -0.24, 0.65, -0.14, 0.24, 1.4, 0.14, shirt, 0);
+                addPlayerCuboid(faces, player, -0.36, 0.67, -0.12, -0.24, 1.35, 0.12, shirt, 0);
+                addPlayerCuboid(faces, player, 0.24, 0.67, -0.12, 0.36, 1.35, 0.12, shirt, 0);
+                addPlayerCuboid(faces, player, -0.22, 1.43, -0.18, 0.22, 1.87, 0.18, skin, player.pitch);
+                faces.sort((a, b) -> Double.compare(b.depth, a.depth));
+                for (PlayerFace face : faces) {
+                    Polygon polygon = new Polygon();
+                    for (Point2D.Double point : face.points) {
+                        polygon.addPoint((int) point.x, (int) point.y);
+                    }
+                    g.setColor(face.color);
+                    g.fillPolygon(polygon);
+                    g.setColor(new Color(18, 20, 28, 55));
+                    g.drawPolygon(polygon);
+                }
+                Point2D.Double[] projected = project(player.x, player.y + 1.95, player.z);
                 if (projected == null) continue;
                 int px = (int) projected[0].x;
                 int py = (int) projected[0].y;
-                g.setColor(new Color(239, 177, 108, 225));
-                g.fillOval(px - 6, py - 6, 12, 12);
                 g.setColor(Color.WHITE);
                 g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 12));
                 g.drawString(player.name, px + 9, py - 5);
+            }
+        }
+
+        private void addPlayerCuboid(List<PlayerFace> faces, PlayerState player,
+                                     double minX, double minY, double minZ,
+                                     double maxX, double maxY, double maxZ,
+                                     Color color, double headPitch) {
+            double yawCos = Math.cos(player.yaw);
+            double yawSin = Math.sin(player.yaw);
+            double pitchCos = Math.cos(headPitch);
+            double pitchSin = Math.sin(headPitch);
+            for (int side = 0; side < FACES.length; side++) {
+                int[] normal = NORMALS[side];
+                double normalY = normal[1] * pitchCos - normal[2] * pitchSin;
+                double normalZ = normal[1] * pitchSin + normal[2] * pitchCos;
+                double worldNormalX = normal[0] * yawCos + normalZ * yawSin;
+                double worldNormalZ = -normal[0] * yawSin + normalZ * yawCos;
+                if (worldNormalX * (cameraX - player.x)
+                        + normalY * (cameraY - player.y - 0.9)
+                        + worldNormalZ * (cameraZ - player.z) <= 0) continue;
+
+                Point2D.Double[] points = new Point2D.Double[4];
+                double depth = 0;
+                boolean visible = true;
+                for (int i = 0; i < points.length; i++) {
+                    double[] vertex = FACES[side][i];
+                    double localX = minX + vertex[0] * (maxX - minX);
+                    double localY = minY + vertex[1] * (maxY - minY);
+                    double localZ = minZ + vertex[2] * (maxZ - minZ);
+                    if (headPitch != 0) {
+                        double relativeY = localY - 1.65;
+                        localY = 1.65 + relativeY * pitchCos - localZ * pitchSin;
+                        localZ = relativeY * pitchSin + localZ * pitchCos;
+                    }
+                    double worldX = player.x + localX * yawCos + localZ * yawSin;
+                    double worldZ = player.z - localX * yawSin + localZ * yawCos;
+                    Point2D.Double[] projected = project(worldX, player.y + localY, worldZ);
+                    if (projected == null) {
+                        visible = false;
+                        break;
+                    }
+                    points[i] = projected[0];
+                    depth += projected[1].x;
+                }
+                if (visible) {
+                    double light = side == 2 ? 1.0 : side == 3 ? 0.58 : 0.78;
+                    faces.add(new PlayerFace(points, depth / 4.0, shade(color, light)));
+                }
             }
         }
 
@@ -1885,6 +1978,18 @@ public final class Zephyr {
                 this.texture = texture;
             }
         }
+
+        private static final class PlayerFace {
+            final Point2D.Double[] points;
+            final double depth;
+            final Color color;
+
+            PlayerFace(Point2D.Double[] points, double depth, Color color) {
+                this.points = points;
+                this.depth = depth;
+                this.color = color;
+            }
+        }
     }
 
     private static final class PlayerState {
@@ -1893,13 +1998,17 @@ public final class Zephyr {
         double x;
         double y;
         double z;
+        double yaw;
+        double pitch;
 
-        PlayerState(int id, String name, double x, double y, double z) {
+        PlayerState(int id, String name, double x, double y, double z, double yaw, double pitch) {
             this.id = id;
             this.name = name;
             this.x = x;
             this.y = y;
             this.z = z;
+            this.yaw = yaw;
+            this.pitch = pitch;
         }
     }
 
