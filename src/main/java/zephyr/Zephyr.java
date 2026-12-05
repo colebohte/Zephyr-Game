@@ -112,6 +112,10 @@ public final class Zephyr {
     private record HotbarUpdate(int slot, int blockId) { }
     private record HeldBlockState(int blockId, boolean canChange) { }
     private record TextColorState(int code, int red, int green, int blue, int alpha) { }
+    private record EntitySpawnState(
+            int id, String name, int x, int y, int z, int yaw, int pitch) { }
+    private record EntityMoveState(
+            int id, int x, int y, int z, int yaw, int pitch, boolean relative) { }
     private record PlayerListEntry(int id, String name, String listName, String groupName, int groupRank) {
         String displayName() {
             return listName.isBlank() ? name : listName;
@@ -235,6 +239,8 @@ public final class Zephyr {
         CompletableFuture<TextColorState> textColor = new CompletableFuture<>();
         CompletableFuture<HackControl> hackControl = new CompletableFuture<>();
         CompletableFuture<boolean[]> blockPermissions = new CompletableFuture<>();
+        CompletableFuture<EntitySpawnState> extendedSpawn = new CompletableFuture<>();
+        CompletableFuture<EntityMoveState> extendedMove = new CompletableFuture<>();
         AtomicReference<Throwable> serverFailure = new AtomicReference<>();
         try (ServerSocket server = new ServerSocket(0)) {
             Thread mockServer = new Thread(() -> {
@@ -252,24 +258,26 @@ public final class Zephyr {
                     writeTestString(identification, 2, "Test server");
                     writeTestString(identification, 66, "Loopback test");
                     out.write(identification);
-                    out.write(ClassicClient.buildCpeExtInfo("Test server", 4));
+                    out.write(ClassicClient.buildCpeExtInfo("Test server", 5));
                     out.write(ClassicClient.buildCpeExtEntry("ExtPlayerList", 2));
                     out.write(ClassicClient.buildCpeExtEntry("TwoWayPing", 1));
                     out.write(ClassicClient.buildCpeExtEntry("LongerMessages", 1));
                     out.write(ClassicClient.buildCpeExtEntry("PlayerClick", 1));
+                    out.write(ClassicClient.buildCpeExtEntry("ExtEntityPositions", 1));
                     out.flush();
 
                     byte[] extensionInfo = ClassicClient.readPacket(in);
                     if ((extensionInfo[0] & 0xFF) != 0x10
-                            || extensionInfo[65] != 0 || extensionInfo[66] != 12) {
+                            || extensionInfo[65] != 0 || extensionInfo[66] != 13) {
                         throw new IOException("Client advertised an incorrect CPE extension count");
                     }
                     String[] expectedExtensions = {
                         "ExtPlayerList", "EnvWeatherType", "HackControl", "BlockPermissions",
                         "EnvColors", "SelectionCuboid", "HeldBlock", "SetHotbar",
-                        "TwoWayPing", "LongerMessages", "TextColors", "PlayerClick"
+                        "TwoWayPing", "LongerMessages", "TextColors", "PlayerClick",
+                        "ExtEntityPositions"
                     };
-                    int[] expectedVersions = {2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+                    int[] expectedVersions = {2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
                     for (int i = 0; i < expectedExtensions.length; i++) {
                         byte[] extensionEntry = ClassicClient.readPacket(in);
                         int version = (extensionEntry[65] & 0xFF) << 24
@@ -290,6 +298,26 @@ public final class Zephyr {
                             || pingReply[2] != 0x12 || pingReply[3] != 0x34) {
                         throw new IOException("Client did not answer the CPE two-way ping");
                     }
+
+                    byte[] extendedSpawnPacket = new byte[80];
+                    extendedSpawnPacket[0] = 0x07;
+                    extendedSpawnPacket[1] = 7;
+                    writeTestString(extendedSpawnPacket, 2, "Extended");
+                    writeTestI32(extendedSpawnPacket, 66, 70_000);
+                    writeTestI32(extendedSpawnPacket, 70, 80_000);
+                    writeTestI32(extendedSpawnPacket, 74, 90_000);
+                    extendedSpawnPacket[78] = 64;
+                    extendedSpawnPacket[79] = 32;
+                    out.write(extendedSpawnPacket);
+                    byte[] extendedMovePacket = new byte[16];
+                    extendedMovePacket[0] = 0x08;
+                    extendedMovePacket[1] = 7;
+                    writeTestI32(extendedMovePacket, 2, 100_000);
+                    writeTestI32(extendedMovePacket, 6, 120_000);
+                    writeTestI32(extendedMovePacket, 10, 140_000);
+                    extendedMovePacket[14] = 96;
+                    extendedMovePacket[15] = 48;
+                    out.write(extendedMovePacket);
 
                     out.write(new byte[]{0x1F, 2});
                     out.write(new byte[]{0x20, 1, 1, 1, 0, 1, 0, 64});
@@ -385,7 +413,10 @@ public final class Zephyr {
                         @Override public void onBlockChanged(int x, int y, int z, int block) { }
                         @Override public void onChat(int playerId, String message) { }
                         @Override public void onEntityAdded(
-                                int id, String name, int x, int y, int z, int yaw, int pitch) { }
+                                int id, String name, int x, int y, int z, int yaw, int pitch) {
+                            extendedSpawn.complete(
+                                    new EntitySpawnState(id, name, x, y, z, yaw, pitch));
+                        }
                         @Override public void onPlayerListEntry(
                                 int id, String name, String listName, String groupName, int groupRank) {
                             listedPlayer.complete(new PlayerListEntry(
@@ -433,7 +464,12 @@ public final class Zephyr {
                         }
                         @Override public void onEntityMoved(int id, int x, int y, int z, int yaw, int pitch,
                                                             boolean relative, boolean hasPosition,
-                                                            boolean hasOrientation) { }
+                                                            boolean hasOrientation) {
+                            if (hasPosition && !relative) {
+                                extendedMove.complete(
+                                        new EntityMoveState(id, x, y, z, yaw, pitch, false));
+                            }
+                        }
                         @Override public void onEntityRemoved(int id) { }
                         @Override public void onDisconnected(String reason) {
                             if (!loadedMap.isDone()) {
@@ -445,6 +481,15 @@ public final class Zephyr {
                 byte[] map = loadedMap.get(5, TimeUnit.SECONDS);
                 check(map.length == 8 && map[0] == 0 && map[7] == 7,
                         "Classic connection negotiates CPE and decompresses a server map");
+                EntitySpawnState spawn = extendedSpawn.get(5, TimeUnit.SECONDS);
+                check(spawn.id == 7 && spawn.name.equals("Extended")
+                                && spawn.x == 70_000 && spawn.y == 80_000 && spawn.z == 90_000
+                                && spawn.yaw == 64 && spawn.pitch == 32,
+                        "ExtEntityPositions decodes 32-bit entity spawn coordinates");
+                EntityMoveState move = extendedMove.get(5, TimeUnit.SECONDS);
+                check(move.id == 7 && move.x == 100_000 && move.y == 120_000
+                                && move.z == 140_000 && move.yaw == 96 && move.pitch == 48,
+                        "ExtEntityPositions decodes 32-bit entity teleport coordinates");
                 client.sendChat("x".repeat(70));
                 client.sendPlayerClick(1, true, Math.PI / 2, Math.PI / 4,
                         255, 1, 2, 3, 4);
@@ -513,6 +558,13 @@ public final class Zephyr {
     private static void writeTestU16(byte[] packet, int offset, int value) {
         packet[offset] = (byte) (value >>> 8);
         packet[offset + 1] = (byte) value;
+    }
+
+    private static void writeTestI32(byte[] packet, int offset, int value) {
+        packet[offset] = (byte) (value >>> 24);
+        packet[offset + 1] = (byte) (value >>> 16);
+        packet[offset + 2] = (byte) (value >>> 8);
+        packet[offset + 3] = (byte) value;
     }
 
     private static int readTestU16(byte[] packet, int offset) {

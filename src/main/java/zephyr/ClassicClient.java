@@ -35,7 +35,8 @@ final class ClassicClient implements AutoCloseable {
         new CpeExtension("TwoWayPing", 1),
         new CpeExtension("LongerMessages", 1),
         new CpeExtension("TextColors", 1),
-        new CpeExtension("PlayerClick", 1)
+        new CpeExtension("PlayerClick", 1),
+        new CpeExtension("ExtEntityPositions", 1)
     };
 
     static {
@@ -99,6 +100,7 @@ final class ClassicClient implements AutoCloseable {
     private boolean clientExtensionsSent;
     private boolean serverSupportsLongerMessages;
     private boolean serverSupportsPlayerClick;
+    private boolean serverSupportsExtEntityPositions;
     private ByteArrayOutputStream compressedMap;
 
     private ClassicClient(String host, int port, String username, String mppass, Listener listener) {
@@ -253,9 +255,15 @@ final class ClassicClient implements AutoCloseable {
     }
 
     static byte[] readPacket(DataInputStream input) throws IOException {
+        return readPacket(input, false);
+    }
+
+    private static byte[] readPacket(DataInputStream input, boolean extendedEntityPositions)
+            throws IOException {
         int opcode = input.read();
         if (opcode < 0) throw new EOFException("Server closed the connection");
         int size = packetSize(opcode);
+        if (extendedEntityPositions && (opcode == 0x07 || opcode == 0x08)) size += 6;
         byte[] packet = new byte[size];
         packet[0] = (byte) opcode;
         input.readFully(packet, 1, size - 1);
@@ -272,7 +280,7 @@ final class ClassicClient implements AutoCloseable {
             output = new DataOutputStream(connection.getOutputStream());
             send(buildLogin(username, mppass));
             listener.onStatus("Connected; waiting for server handshake");
-            while (!closed) handle(readPacket(input));
+            while (!closed) handle(readPacket(input, serverSupportsExtEntityPositions));
         } catch (IOException | IllegalArgumentException e) {
             if (!closed) listener.onDisconnected(e.getMessage() == null ? "Connection failed" : e.getMessage());
         } finally {
@@ -301,12 +309,24 @@ final class ClassicClient implements AutoCloseable {
             case 0x04 -> loadWorld(packet);
             case 0x06 -> listener.onBlockChanged(u16(packet, 1), u16(packet, 3),
                     u16(packet, 5), packet[7] & 0xFF);
-            case 0x07 -> listener.onEntityAdded(packet[1] & 0xFF,
-                    readString(packet, 2, 64), u16(packet, 66), u16(packet, 68), u16(packet, 70),
-                    packet[72] & 0xFF, packet[73] & 0xFF);
-            case 0x08 -> listener.onEntityMoved(packet[1] & 0xFF,
-                    u16(packet, 2), u16(packet, 4), u16(packet, 6),
-                    packet[8] & 0xFF, packet[9] & 0xFF, false, true, true);
+            case 0x07 -> {
+                boolean extended = serverSupportsExtEntityPositions;
+                listener.onEntityAdded(packet[1] & 0xFF, readString(packet, 2, 64),
+                        extended ? u32(packet, 66) : u16(packet, 66),
+                        extended ? u32(packet, 70) : u16(packet, 68),
+                        extended ? u32(packet, 74) : u16(packet, 70),
+                        packet[extended ? 78 : 72] & 0xFF,
+                        packet[extended ? 79 : 73] & 0xFF);
+            }
+            case 0x08 -> {
+                boolean extended = serverSupportsExtEntityPositions;
+                listener.onEntityMoved(packet[1] & 0xFF,
+                        extended ? u32(packet, 2) : u16(packet, 2),
+                        extended ? u32(packet, 6) : u16(packet, 4),
+                        extended ? u32(packet, 10) : u16(packet, 6),
+                        packet[extended ? 14 : 8] & 0xFF,
+                        packet[extended ? 15 : 9] & 0xFF, false, true, true);
+            }
             case 0x09 -> listener.onEntityMoved(packet[1] & 0xFF,
                     packet[2], packet[3], packet[4], packet[5] & 0xFF, packet[6] & 0xFF,
                     true, true, true);
@@ -332,6 +352,9 @@ final class ClassicClient implements AutoCloseable {
                 }
                 if (extensionName.equalsIgnoreCase("PlayerClick") && u32(packet, 65) >= 1) {
                     serverSupportsPlayerClick = true;
+                }
+                if (extensionName.equalsIgnoreCase("ExtEntityPositions") && u32(packet, 65) >= 1) {
+                    serverSupportsExtEntityPositions = true;
                 }
                 serverExtensionsRemaining--;
                 sendClientExtensionsIfReady();
