@@ -104,6 +104,7 @@ public final class Zephyr {
     private record ConnectionOptions(String address, String username, String mppass) { }
     private record HackControl(
             boolean canFly, boolean canNoclip, boolean canSpeed, int jumpHeight) { }
+    private record EnvironmentColorState(int variable, int red, int green, int blue, boolean reset) { }
     private record PlayerListEntry(int id, String name, String listName, String groupName, int groupRank) {
         String displayName() {
             return listName.isBlank() ? name : listName;
@@ -159,7 +160,7 @@ public final class Zephyr {
         BufferedImage frame = new BufferedImage(800, 600, BufferedImage.TYPE_INT_ARGB);
         Graphics2D graphics = frame.createGraphics();
         try {
-            new Renderer(world, 16.5, 12.0, 16.5, 0.6, -0.12, 0.25, 0,
+            new Renderer(world, 16.5, 12.0, 16.5, 0.6, -0.12, 0.25, 0, new Color[8],
                     List.of(), 800, 600).draw(graphics);
         } finally {
             graphics.dispose();
@@ -204,6 +205,8 @@ public final class Zephyr {
         CompletableFuture<PlayerListEntry> listedPlayer = new CompletableFuture<>();
         CompletableFuture<Integer> removedPlayer = new CompletableFuture<>();
         CompletableFuture<Integer> weatherType = new CompletableFuture<>();
+        CompletableFuture<EnvironmentColorState> environmentColor = new CompletableFuture<>();
+        CompletableFuture<EnvironmentColorState> resetEnvironmentColor = new CompletableFuture<>();
         CompletableFuture<HackControl> hackControl = new CompletableFuture<>();
         CompletableFuture<boolean[]> blockPermissions = new CompletableFuture<>();
         AtomicReference<Throwable> serverFailure = new AtomicReference<>();
@@ -229,13 +232,13 @@ public final class Zephyr {
 
                     byte[] extensionInfo = ClassicClient.readPacket(in);
                     if ((extensionInfo[0] & 0xFF) != 0x10
-                            || extensionInfo[65] != 0 || extensionInfo[66] != 4) {
+                            || extensionInfo[65] != 0 || extensionInfo[66] != 5) {
                         throw new IOException("Client advertised an incorrect CPE extension count");
                     }
                     String[] expectedExtensions = {
-                        "ExtPlayerList", "EnvWeatherType", "HackControl", "BlockPermissions"
+                        "ExtPlayerList", "EnvWeatherType", "HackControl", "BlockPermissions", "EnvColors"
                     };
-                    int[] expectedVersions = {2, 1, 1, 1};
+                    int[] expectedVersions = {2, 1, 1, 1, 1};
                     for (int i = 0; i < expectedExtensions.length; i++) {
                         byte[] extensionEntry = ClassicClient.readPacket(in);
                         int version = (extensionEntry[65] & 0xFF) << 24
@@ -252,6 +255,8 @@ public final class Zephyr {
                     out.write(new byte[]{0x1F, 2});
                     out.write(new byte[]{0x20, 1, 1, 1, 0, 1, 0, 64});
                     out.write(new byte[]{0x1C, 1, 0, 1});
+                    out.write(new byte[]{0x19, 0, 0, (byte) 128, 0, (byte) 200, 0, (byte) 255});
+                    out.write(new byte[]{0x19, 0, 1, 0, 0, 0, 0, 0});
                     byte[] player = new byte[196];
                     player[0] = 0x16;
                     player[2] = 42;
@@ -314,6 +319,12 @@ public final class Zephyr {
                         @Override public void onWeatherChanged(int weather) {
                             weatherType.complete(weather);
                         }
+                        @Override public void onEnvironmentColor(
+                                int variable, int red, int green, int blue, boolean reset) {
+                            EnvironmentColorState state =
+                                    new EnvironmentColorState(variable, red, green, blue, reset);
+                            (reset ? resetEnvironmentColor : environmentColor).complete(state);
+                        }
                         @Override public void onHackControl(
                                 boolean canFly, boolean canNoclip, boolean canSpeed,
                                 boolean canRespawn, boolean canUseThirdPerson, int jumpHeight) {
@@ -347,6 +358,12 @@ public final class Zephyr {
                         "ExtPlayerList removal decodes its 16-bit player ID");
                 check(weatherType.get(5, TimeUnit.SECONDS) == 2,
                         "EnvWeatherType decodes snowy weather");
+                EnvironmentColorState color = environmentColor.get(5, TimeUnit.SECONDS);
+                check(color.variable == 0 && color.red == 128 && color.green == 200
+                                && color.blue == 255 && !color.reset,
+                        "EnvColors decodes the sky color from 16-bit channel fields");
+                check(resetEnvironmentColor.get(5, TimeUnit.SECONDS).reset,
+                        "EnvColors resets a channel containing an out-of-range value");
                 HackControl control = hackControl.get(5, TimeUnit.SECONDS);
                 check(control.canFly && control.canNoclip && control.canSpeed
                                 && control.jumpHeight == 64,
@@ -427,6 +444,7 @@ public final class Zephyr {
         private double jumpVelocity = 7.0;
         private int selected;
         private int weatherType;
+        private final Color[] environmentColors = new Color[8];
         private int lastMouseX = -1;
         private int lastMouseY = -1;
         private long lastFrameNanos = System.nanoTime();
@@ -608,6 +626,12 @@ public final class Zephyr {
 
                             @Override public void onWeatherChanged(int weather) {
                                 onUi(() -> weatherType = weather);
+                            }
+
+                            @Override public void onEnvironmentColor(
+                                    int variable, int red, int green, int blue, boolean reset) {
+                                onUi(() -> environmentColors[variable] = reset
+                                        ? null : new Color(red, green, blue));
                             }
 
                             @Override public void onHackControl(
@@ -859,8 +883,8 @@ public final class Zephyr {
             super.paintComponent(graphics);
             Graphics2D g = (Graphics2D) graphics.create();
             g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            new Renderer(world, x, y + 1.62, z, yaw, pitch, timeOfDay, weatherType, players.values(),
-                    getWidth(), getHeight()).draw(g);
+            new Renderer(world, x, y + 1.62, z, yaw, pitch, timeOfDay, weatherType,
+                    environmentColors, players.values(), getWidth(), getHeight()).draw(g);
             drawHud(g);
             drawPlayerList(g);
             if (paused) drawPauseMenu(g);
@@ -1073,6 +1097,7 @@ public final class Zephyr {
         private final double pitch;
         private final double timeOfDay;
         private final int weatherType;
+        private final Color[] environmentColors;
         private final Iterable<PlayerState> players;
         private final int width;
         private final int height;
@@ -1080,7 +1105,7 @@ public final class Zephyr {
 
         Renderer(World world, double cameraX, double cameraY, double cameraZ,
                  double yaw, double pitch, double timeOfDay, int weatherType,
-                 Iterable<PlayerState> players,
+                 Color[] environmentColors, Iterable<PlayerState> players,
                  int width, int height) {
             this.world = world;
             this.cameraX = cameraX;
@@ -1090,6 +1115,7 @@ public final class Zephyr {
             this.pitch = pitch;
             this.timeOfDay = timeOfDay;
             this.weatherType = weatherType;
+            this.environmentColors = environmentColors;
             this.players = players;
             this.width = width;
             this.height = height;
@@ -1099,10 +1125,18 @@ public final class Zephyr {
         void draw(Graphics2D g) {
             double daylight = Math.max(0.0, Math.sin(timeOfDay * Math.PI * 2.0));
             double skyLight = 0.18 + daylight * 0.82;
-            Color sky = blend(new Color(10, 19, 47), new Color(82, 155, 217), skyLight);
-            Color horizon = blend(new Color(36, 44, 71), new Color(197, 224, 231), skyLight);
+            Color customSky = environmentColors[5] != null
+                    ? environmentColors[5] : environmentColors[0];
+            Color sky = customSky == null
+                    ? blend(new Color(10, 19, 47), new Color(82, 155, 217), skyLight)
+                    : customSky;
+            Color horizon = environmentColors[2] != null ? environmentColors[2]
+                    : customSky == null
+                    ? blend(new Color(36, 44, 71), new Color(197, 224, 231), skyLight)
+                    : blend(customSky, new Color(197, 224, 231), 0.2);
             g.setPaint(new GradientPaint(0, 0, sky, 0, height, horizon));
             g.fillRect(0, 0, width, height);
+            drawSkyFeatures(g, daylight);
             List<Face> faces = new ArrayList<>();
             int minX = Math.max(0, (int) cameraX - 25);
             int maxX = Math.min(world.width - 1, (int) cameraX + 25);
@@ -1142,7 +1176,15 @@ public final class Zephyr {
                             if (visible) {
                                 double ambient = 0.30 + daylight * 0.70;
                                 double light = (side == 2 ? 1.0 : side == 3 ? 0.52 : 0.78) * ambient;
-                                faces.add(new Face(points, depthSum / 4.0, shade(block.color, light)));
+                                Color faceColor = shade(block.color, light);
+                                if (side == 3 && environmentColors[3] != null) {
+                                    faceColor = blend(faceColor, environmentColors[3], 0.35);
+                                }
+                                if (environmentColors[2] != null) {
+                                    double fog = clamp((depthSum / 4.0 - 12.0) / 18.0, 0, 0.88);
+                                    faceColor = blend(faceColor, environmentColors[2], fog);
+                                }
+                                faces.add(new Face(points, depthSum / 4.0, faceColor));
                             }
                         }
                     }
@@ -1165,6 +1207,26 @@ public final class Zephyr {
             drawWeather(g);
             drawPlayers(g);
             drawTarget(g);
+        }
+
+        private void drawSkyFeatures(Graphics2D g, double daylight) {
+            Color sun = environmentColors[4];
+            if (sun != null && daylight > 0) {
+                g.setColor(sun);
+                int diameter = Math.max(24, Math.min(width, height) / 12);
+                g.fillOval(width * 3 / 4, height / 8, diameter, diameter);
+            }
+            Color clouds = environmentColors[1];
+            if (clouds != null) {
+                g.setColor(new Color(clouds.getRed(), clouds.getGreen(), clouds.getBlue(), 150));
+                int drift = (int) (System.nanoTime() / 100_000_000L % Math.max(width, 1));
+                for (int i = 0; i < 4; i++) {
+                    int cloudX = Math.floorMod(i * width / 4 + drift, width);
+                    int cloudY = height / 7 + i % 2 * height / 16;
+                    g.fillOval(cloudX, cloudY, Math.max(60, width / 7), 18);
+                    g.fillOval(cloudX + 18, cloudY - 8, Math.max(40, width / 10), 20);
+                }
+            }
         }
 
         private void drawWeather(Graphics2D g) {

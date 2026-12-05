@@ -25,7 +25,8 @@ final class ClassicClient implements AutoCloseable {
         new CpeExtension("ExtPlayerList", 2),
         new CpeExtension("EnvWeatherType", 1),
         new CpeExtension("HackControl", 1),
-        new CpeExtension("BlockPermissions", 1)
+        new CpeExtension("BlockPermissions", 1),
+        new CpeExtension("EnvColors", 1)
     };
 
     static {
@@ -56,6 +57,7 @@ final class ClassicClient implements AutoCloseable {
         void onPlayerListEntry(int id, String playerName, String listName, String groupName, int groupRank);
         void onPlayerListRemoved(int id);
         void onWeatherChanged(int weatherType);
+        void onEnvironmentColor(int variable, int red, int green, int blue, boolean reset);
         void onHackControl(boolean canFly, boolean canNoclip, boolean canSpeed,
                            boolean canRespawn, boolean canUseThirdPerson, int jumpHeight);
         void onBlockPermissions(int blockId, boolean canPlace, boolean canDelete);
@@ -291,6 +293,14 @@ final class ClassicClient implements AutoCloseable {
                     readString(packet, 3, 64), readString(packet, 67, 64),
                     readString(packet, 131, 64), packet[195] & 0xFF);
             case 0x18 -> listener.onPlayerListRemoved(u16(packet, 1));
+            case 0x19 -> {
+                int variable = packet[1] & 0xFF;
+                if (variable < 8) {
+                    boolean reset = packet[2] != 0 || packet[4] != 0 || packet[6] != 0;
+                    listener.onEnvironmentColor(variable, packet[3] & 0xFF,
+                            packet[5] & 0xFF, packet[7] & 0xFF, reset);
+                }
+            }
             case 0x1F -> {
                 int weather = packet[1] & 0xFF;
                 if (weather > 2) throw new IOException("Server sent an unsupported weather type: " + weather);

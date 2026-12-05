@@ -1,6 +1,6 @@
 # Zephyr
 
-Zephyr is a Java voxel game and an ongoing ClassiCube client port. It currently supports local sandbox play and an initial subset of the Classic multiplayer protocol, including login, map transfer, block updates, chat, player movement, the CPE ExtPlayerList v2 roster, server weather, HackControl movement permissions, and BlockPermissions.
+Zephyr is a Java voxel game and an ongoing ClassiCube client port. It currently supports local sandbox play and an initial subset of the Classic multiplayer protocol, including login, map transfer, block updates, chat, player movement, the CPE ExtPlayerList v2 roster, server weather, EnvColors sky/fog effects, HackControl movement permissions, and BlockPermissions.
 
 ## Requirements
 
