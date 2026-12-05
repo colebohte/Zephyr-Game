@@ -47,6 +47,8 @@ final class ClassicClient implements AutoCloseable {
         void onBlockChanged(int x, int y, int z, int block);
         void onChat(int playerId, String message);
         void onEntityAdded(int id, String name, int x, int y, int z, int yaw, int pitch);
+        void onPlayerListEntry(int id, String playerName, String listName, String groupName, int groupRank);
+        void onPlayerListRemoved(int id);
         void onEntityMoved(int id, int x, int y, int z, int yaw, int pitch,
                            boolean relative, boolean hasPosition, boolean hasOrientation);
         void onEntityRemoved(int id);
@@ -64,6 +66,8 @@ final class ClassicClient implements AutoCloseable {
     private volatile DataOutputStream output;
     private volatile boolean closed;
     private int serverExtensionsRemaining;
+    private boolean serverExtInfoReceived;
+    private boolean clientExtensionsSent;
     private ByteArrayOutputStream compressedMap;
 
     private ClassicClient(String host, int port, String username, String mppass, Listener listener) {
@@ -145,6 +149,14 @@ final class ClassicClient implements AutoCloseable {
         packet[0] = 0x10;
         writeString(packet, 1, appName);
         putU16(packet, 65, extensionCount);
+        return packet;
+    }
+
+    static byte[] buildCpeExtEntry(String extensionName, int version) {
+        byte[] packet = new byte[69];
+        packet[0] = 0x11;
+        writeString(packet, 1, extensionName);
+        ByteBuffer.wrap(packet, 65, 4).order(ByteOrder.BIG_ENDIAN).putInt(version);
         return packet;
     }
 
@@ -255,16 +267,29 @@ final class ClassicClient implements AutoCloseable {
             case 0x0F -> listener.onStatus("Server permission level: " + (packet[1] & 0xFF));
             case 0x10 -> {
                 String serverName = readString(packet, 1, 64);
-                serverExtensionsRemaining = u16(packet, 65);
-                send(buildCpeExtInfo("Zephyr", 0));
+                serverExtensionsRemaining += u16(packet, 65);
+                serverExtInfoReceived = true;
                 listener.onStatus("CPE negotiation started with " + serverName);
+                sendClientExtensionsIfReady();
             }
             case 0x11 -> {
-                if (serverExtensionsRemaining > 0) serverExtensionsRemaining--;
-                if (serverExtensionsRemaining == 0) listener.onStatus("CPE negotiation complete");
+                serverExtensionsRemaining--;
+                sendClientExtensionsIfReady();
             }
+            case 0x16 -> listener.onPlayerListEntry(u16(packet, 1),
+                    readString(packet, 3, 64), readString(packet, 67, 64),
+                    readString(packet, 131, 64), packet[195] & 0xFF);
+            case 0x18 -> listener.onPlayerListRemoved(u16(packet, 1));
             default -> { }
         }
+    }
+
+    private void sendClientExtensionsIfReady() throws IOException {
+        if (!serverExtInfoReceived || serverExtensionsRemaining != 0 || clientExtensionsSent) return;
+        send(buildCpeExtInfo("Zephyr", 1));
+        send(buildCpeExtEntry("ExtPlayerList", 2));
+        clientExtensionsSent = true;
+        listener.onStatus("CPE negotiation complete");
     }
 
     private void loadWorld(byte[] packet) throws IOException {

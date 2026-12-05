@@ -15,6 +15,7 @@ import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.Polygon;
 import java.awt.RenderingHints;
+import java.awt.Shape;
 import java.awt.event.KeyEvent;
 import java.awt.event.KeyListener;
 import java.awt.event.MouseAdapter;
@@ -40,6 +41,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -100,6 +102,11 @@ public final class Zephyr {
     }
 
     private record ConnectionOptions(String address, String username, String mppass) { }
+    private record PlayerListEntry(int id, String name, String listName, String groupName, int groupRank) {
+        String displayName() {
+            return listName.isBlank() ? name : listName;
+        }
+    }
 
     private static void runSelfTests() {
         World world = new World(32, 24, 32, 8128L);
@@ -136,10 +143,13 @@ public final class Zephyr {
                 "Classic login advertises CPE support");
         check(ClassicClient.buildCpeExtInfo("Zephyr", 0).length == 67,
                 "CPE extension info packet has fixed framing");
+        check(ClassicClient.buildCpeExtEntry("ExtPlayerList", 2).length == 69,
+                "CPE extension entries have fixed framing");
         check(ClassicClient.parseAddress("classicube://example.org:25566").port() == 25566,
                 "server URLs parse their explicit port");
         check(ClassicClient.packetSize(0x03) == 1028, "Classic map chunks use the fixed packet size");
         check(ClassicClient.packetSize(0x28) == 65, "map URL packets use the unextended CPE size");
+        check(ClassicClient.packetSize(0x18) == 3, "ExtPlayerList removal uses a 16-bit player ID");
         testClassicServerConnection();
         BufferedImage frame = new BufferedImage(800, 600, BufferedImage.TYPE_INT_ARGB);
         Graphics2D graphics = frame.createGraphics();
@@ -186,6 +196,8 @@ public final class Zephyr {
 
     private static void testClassicServerConnection() {
         CompletableFuture<byte[]> loadedMap = new CompletableFuture<>();
+        CompletableFuture<PlayerListEntry> listedPlayer = new CompletableFuture<>();
+        CompletableFuture<Integer> removedPlayer = new CompletableFuture<>();
         AtomicReference<Throwable> serverFailure = new AtomicReference<>();
         try (ServerSocket server = new ServerSocket(0)) {
             Thread mockServer = new Thread(() -> {
@@ -203,14 +215,30 @@ public final class Zephyr {
                     writeTestString(identification, 2, "Test server");
                     writeTestString(identification, 66, "Loopback test");
                     out.write(identification);
-                    out.write(ClassicClient.buildCpeExtInfo("Test server", 0));
+                    out.write(ClassicClient.buildCpeExtInfo("Test server", 1));
+                    out.write(ClassicClient.buildCpeExtEntry("ExtPlayerList", 2));
                     out.flush();
 
-                    byte[] extensionResponse = ClassicClient.readPacket(in);
-                    if ((extensionResponse[0] & 0xFF) != 0x10
-                            || extensionResponse[65] != 0 || extensionResponse[66] != 0) {
-                        throw new IOException("Client did not answer the CPE extension handshake");
+                    byte[] extensionInfo = ClassicClient.readPacket(in);
+                    byte[] extensionEntry = ClassicClient.readPacket(in);
+                    if ((extensionInfo[0] & 0xFF) != 0x10
+                            || extensionInfo[65] != 0 || extensionInfo[66] != 1
+                            || (extensionEntry[0] & 0xFF) != 0x11
+                            || !readTestString(extensionEntry, 1, 64).equals("ExtPlayerList")
+                            || extensionEntry[65] != 0 || extensionEntry[66] != 0
+                            || extensionEntry[67] != 0 || extensionEntry[68] != 2) {
+                        throw new IOException("Client did not negotiate ExtPlayerList v2 correctly");
                     }
+
+                    byte[] player = new byte[196];
+                    player[0] = 0x16;
+                    player[2] = 42;
+                    writeTestString(player, 3, "Player42");
+                    writeTestString(player, 67, "Builder");
+                    writeTestString(player, 131, "Architects");
+                    player[195] = 7;
+                    out.write(player);
+                    out.write(new byte[]{0x18, 0, 42});
 
                     byte[] rawBlocks = {0, 1, 2, 3, 4, 5, 6, 7};
                     ByteArrayOutputStream compressedBytes = new ByteArrayOutputStream();
@@ -253,6 +281,14 @@ public final class Zephyr {
                         @Override public void onChat(int playerId, String message) { }
                         @Override public void onEntityAdded(
                                 int id, String name, int x, int y, int z, int yaw, int pitch) { }
+                        @Override public void onPlayerListEntry(
+                                int id, String name, String listName, String groupName, int groupRank) {
+                            listedPlayer.complete(new PlayerListEntry(
+                                    id, name, listName, groupName, groupRank));
+                        }
+                        @Override public void onPlayerListRemoved(int id) {
+                            removedPlayer.complete(id);
+                        }
                         @Override public void onEntityMoved(int id, int x, int y, int z, int yaw, int pitch,
                                                             boolean relative, boolean hasPosition,
                                                             boolean hasOrientation) { }
@@ -267,6 +303,13 @@ public final class Zephyr {
                 byte[] map = loadedMap.get(5, TimeUnit.SECONDS);
                 check(map.length == 8 && map[0] == 0 && map[7] == 7,
                         "Classic connection negotiates CPE and decompresses a server map");
+                PlayerListEntry player = listedPlayer.get(5, TimeUnit.SECONDS);
+                check(player.id == 42 && player.name.equals("Player42")
+                                && player.listName.equals("Builder")
+                                && player.groupName.equals("Architects") && player.groupRank == 7,
+                        "ExtPlayerList entries decode their names and group metadata");
+                check(removedPlayer.get(5, TimeUnit.SECONDS) == 42,
+                        "ExtPlayerList removal decodes its 16-bit player ID");
                 if (serverFailure.get() != null) {
                     throw new AssertionError("Mock Classic server failed", serverFailure.get());
                 }
@@ -283,6 +326,13 @@ public final class Zephyr {
         byte[] text = value.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
         java.util.Arrays.fill(packet, offset, offset + 64, (byte) ' ');
         System.arraycopy(text, 0, packet, offset, text.length);
+    }
+
+    private static String readTestString(byte[] packet, int offset, int length) {
+        int end = offset + length;
+        while (end > offset && packet[end - 1] == ' ') end--;
+        return new String(packet, offset, end - offset,
+                java.nio.charset.StandardCharsets.ISO_8859_1);
     }
 
     private static final class GameWindow {
@@ -313,6 +363,7 @@ public final class Zephyr {
         private World world;
         private final boolean[] keys = new boolean[512];
         private final Map<Integer, PlayerState> players = new HashMap<>();
+        private final Map<Integer, PlayerListEntry> playerList = new TreeMap<>();
         private final ArrayDeque<String> chat = new ArrayDeque<>();
         private final Block[] hotbar = {
                 Block.GRASS, Block.DIRT, Block.STONE, Block.SAND, Block.WOOD,
@@ -338,6 +389,7 @@ public final class Zephyr {
         private boolean onlineMap;
         private boolean onlinePositionReady;
         private boolean paused;
+        private boolean showPlayerList;
         private boolean dayCycle = true;
         private boolean dirty;
         private String status = "Welcome to Zephyr";
@@ -366,6 +418,7 @@ public final class Zephyr {
             }
             setPreferredSize(new Dimension(1100, 700));
             setFocusable(true);
+            setFocusTraversalKeysEnabled(false);
             addKeyListener(this);
             MouseAdapter mouse = new MouseAdapter() {
                 @Override public void mousePressed(MouseEvent e) {
@@ -466,7 +519,9 @@ public final class Zephyr {
                             @Override public void onEntityAdded(
                                     int id, String name, int bx, int by, int bz, int playerYaw, int playerPitch) {
                                 onUi(() -> {
-                                    PlayerState player = new PlayerState(id, name, bx / 32.0,
+                                    PlayerListEntry listEntry = playerList.get(id);
+                                    String displayName = listEntry == null ? name : listEntry.displayName();
+                                    PlayerState player = new PlayerState(id, displayName, bx / 32.0,
                                             (by - 51) / 32.0, bz / 32.0);
                                     if (id == 255) {
                                         x = player.x;
@@ -477,6 +532,21 @@ public final class Zephyr {
                                         players.put(id, player);
                                     }
                                 });
+                            }
+
+                            @Override public void onPlayerListEntry(
+                                    int id, String name, String listName, String groupName, int groupRank) {
+                                onUi(() -> {
+                                    PlayerListEntry entry = new PlayerListEntry(
+                                            id, name, listName, groupName, groupRank);
+                                    playerList.put(id, entry);
+                                    PlayerState player = players.get(id);
+                                    if (player != null) player.name = entry.displayName();
+                                });
+                            }
+
+                            @Override public void onPlayerListRemoved(int id) {
+                                onUi(() -> playerList.remove(id));
                             }
 
                             @Override public void onEntityMoved(
@@ -691,8 +761,42 @@ public final class Zephyr {
             new Renderer(world, x, y + 1.62, z, yaw, pitch, timeOfDay, players.values(),
                     getWidth(), getHeight()).draw(g);
             drawHud(g);
+            drawPlayerList(g);
             if (paused) drawPauseMenu(g);
             g.dispose();
+        }
+
+        private void drawPlayerList(Graphics2D g) {
+            if (!showPlayerList || playerList.isEmpty()) return;
+            int panelWidth = Math.min(430, getWidth() - 32);
+            int rowHeight = 24;
+            int panelHeight = Math.min(54 + playerList.size() * rowHeight, getHeight() - 32);
+            int left = (getWidth() - panelWidth) / 2;
+            int top = 16;
+            g.setColor(new Color(7, 18, 30, 220));
+            g.fillRoundRect(left, top, panelWidth, panelHeight, 12, 12);
+            g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 14));
+            g.setColor(Color.WHITE);
+            g.drawString("Players (" + playerList.size() + ")", left + 16, top + 23);
+
+            Shape oldClip = g.getClip();
+            g.clipRect(left, top + 34, panelWidth, panelHeight - 38);
+            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 13));
+            int rowY = top + 54;
+            for (PlayerListEntry entry : playerList.values()) {
+                String label = entry.groupName().isBlank() ? entry.displayName()
+                        : entry.groupName() + "  " + entry.displayName();
+                g.setColor(new Color(235, 242, 248));
+                g.drawString(label, left + 16, rowY);
+                if (entry.groupRank() > 0) {
+                    String rank = Integer.toString(entry.groupRank());
+                    int rankWidth = g.getFontMetrics().stringWidth(rank);
+                    g.setColor(new Color(183, 199, 215));
+                    g.drawString(rank, left + panelWidth - rankWidth - 16, rowY);
+                }
+                rowY += rowHeight;
+            }
+            g.setClip(oldClip);
         }
 
         private void drawHud(Graphics2D g) {
@@ -798,10 +902,15 @@ public final class Zephyr {
             if (code == KeyEvent.VK_ESCAPE) {
                 paused = !paused;
                 java.util.Arrays.fill(keys, false);
+                showPlayerList = false;
                 return;
             }
             if (code == KeyEvent.VK_F5) {
                 saveWorld();
+                return;
+            }
+            if (code == KeyEvent.VK_TAB) {
+                showPlayerList = true;
                 return;
             }
             if (paused) return;
@@ -832,6 +941,7 @@ public final class Zephyr {
         @Override public void keyReleased(KeyEvent e) {
             int code = e.getKeyCode();
             if (code < keys.length) keys[code] = false;
+            if (code == KeyEvent.VK_TAB) showPlayerList = false;
         }
 
         @Override public void keyTyped(KeyEvent e) { }
@@ -1034,7 +1144,7 @@ public final class Zephyr {
 
     private static final class PlayerState {
         final int id;
-        final String name;
+        String name;
         double x;
         double y;
         double z;

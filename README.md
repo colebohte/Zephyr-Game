@@ -1,6 +1,6 @@
 # Zephyr
 
-Zephyr is a Java voxel game and an ongoing ClassiCube client port. It currently supports local sandbox play and an initial subset of the Classic multiplayer protocol, including login, map transfer, block updates, chat, and player movement. CPE extensions are negotiated but not yet implemented.
+Zephyr is a Java voxel game and an ongoing ClassiCube client port. It currently supports local sandbox play and an initial subset of the Classic multiplayer protocol, including login, map transfer, block updates, chat, player movement, and the CPE ExtPlayerList v2 roster.
 
 ## Requirements
 
@@ -42,6 +42,7 @@ java -cp out zephyr.Zephyr --self-test
 - **G** — toggle creative flight
 - **F5** — save your world
 - **Escape** — pause and open the game menu
+- **Tab** — show the multiplayer player list
 
 The world is generated locally and saved periodically after edits and when you quit. Use the pause menu to save, toggle creative flight or the day/night cycle, or save and quit. Press **F5** to save at any time. World saves are stored in `.zephyr/worlds/meadow.zph` in your home folder.
 
