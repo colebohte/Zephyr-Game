@@ -16,6 +16,7 @@ import java.awt.Graphics2D;
 import java.awt.Polygon;
 import java.awt.RenderingHints;
 import java.awt.Shape;
+import java.awt.Stroke;
 import java.awt.event.KeyEvent;
 import java.awt.event.KeyListener;
 import java.awt.event.MouseAdapter;
@@ -105,6 +106,9 @@ public final class Zephyr {
     private record HackControl(
             boolean canFly, boolean canNoclip, boolean canSpeed, int jumpHeight) { }
     private record EnvironmentColorState(int variable, int red, int green, int blue, boolean reset) { }
+    private record SelectionState(
+            int id, String label, int x1, int y1, int z1, int x2, int y2, int z2,
+            int red, int green, int blue, int alpha) { }
     private record PlayerListEntry(int id, String name, String listName, String groupName, int groupRank) {
         String displayName() {
             return listName.isBlank() ? name : listName;
@@ -156,12 +160,16 @@ public final class Zephyr {
         check(ClassicClient.packetSize(0x1F) == 2, "weather packets have a one-byte weather value");
         check(ClassicClient.packetSize(0x20) == 8, "HackControl packets include permissions and jump height");
         check(ClassicClient.packetSize(0x1C) == 4, "BlockPermissions packets include both action flags");
+        check(ClassicClient.packetSize(0x1A) == 86 && ClassicClient.packetSize(0x1B) == 2,
+                "selection cuboid create and remove packets have fixed sizes");
+        check(ClassicClient.packetSize(0x1A) == 86 && ClassicClient.packetSize(0x1B) == 2,
+                "selection cuboid create and remove packets have fixed sizes");
         testClassicServerConnection();
         BufferedImage frame = new BufferedImage(800, 600, BufferedImage.TYPE_INT_ARGB);
         Graphics2D graphics = frame.createGraphics();
         try {
             new Renderer(world, 16.5, 12.0, 16.5, 0.6, -0.12, 0.25, 0, new Color[8],
-                    List.of(), 800, 600).draw(graphics);
+                    List.of(), List.of(), 800, 600).draw(graphics);
         } finally {
             graphics.dispose();
         }
@@ -207,6 +215,8 @@ public final class Zephyr {
         CompletableFuture<Integer> weatherType = new CompletableFuture<>();
         CompletableFuture<EnvironmentColorState> environmentColor = new CompletableFuture<>();
         CompletableFuture<EnvironmentColorState> resetEnvironmentColor = new CompletableFuture<>();
+        CompletableFuture<SelectionState> selection = new CompletableFuture<>();
+        CompletableFuture<Integer> removedSelection = new CompletableFuture<>();
         CompletableFuture<HackControl> hackControl = new CompletableFuture<>();
         CompletableFuture<boolean[]> blockPermissions = new CompletableFuture<>();
         AtomicReference<Throwable> serverFailure = new AtomicReference<>();
@@ -232,13 +242,14 @@ public final class Zephyr {
 
                     byte[] extensionInfo = ClassicClient.readPacket(in);
                     if ((extensionInfo[0] & 0xFF) != 0x10
-                            || extensionInfo[65] != 0 || extensionInfo[66] != 5) {
+                            || extensionInfo[65] != 0 || extensionInfo[66] != 6) {
                         throw new IOException("Client advertised an incorrect CPE extension count");
                     }
                     String[] expectedExtensions = {
-                        "ExtPlayerList", "EnvWeatherType", "HackControl", "BlockPermissions", "EnvColors"
+                        "ExtPlayerList", "EnvWeatherType", "HackControl", "BlockPermissions",
+                        "EnvColors", "SelectionCuboid"
                     };
-                    int[] expectedVersions = {2, 1, 1, 1, 1};
+                    int[] expectedVersions = {2, 1, 1, 1, 1, 1};
                     for (int i = 0; i < expectedExtensions.length; i++) {
                         byte[] extensionEntry = ClassicClient.readPacket(in);
                         int version = (extensionEntry[65] & 0xFF) << 24
@@ -257,6 +268,22 @@ public final class Zephyr {
                     out.write(new byte[]{0x1C, 1, 0, 1});
                     out.write(new byte[]{0x19, 0, 0, (byte) 128, 0, (byte) 200, 0, (byte) 255});
                     out.write(new byte[]{0x19, 0, 1, 0, 0, 0, 0, 0});
+                    byte[] selectionPacket = new byte[86];
+                    selectionPacket[0] = 0x1A;
+                    selectionPacket[1] = 5;
+                    writeTestString(selectionPacket, 2, "Protected area");
+                    writeTestU16(selectionPacket, 66, -4);
+                    writeTestU16(selectionPacket, 68, 5);
+                    writeTestU16(selectionPacket, 70, 6);
+                    writeTestU16(selectionPacket, 72, 7);
+                    writeTestU16(selectionPacket, 74, 8);
+                    writeTestU16(selectionPacket, 76, 9);
+                    selectionPacket[79] = (byte) 240;
+                    selectionPacket[81] = (byte) 128;
+                    selectionPacket[83] = 64;
+                    selectionPacket[85] = (byte) 200;
+                    out.write(selectionPacket);
+                    out.write(new byte[]{0x1B, 5});
                     byte[] player = new byte[196];
                     player[0] = 0x16;
                     player[2] = 42;
@@ -325,6 +352,14 @@ public final class Zephyr {
                                     new EnvironmentColorState(variable, red, green, blue, reset);
                             (reset ? resetEnvironmentColor : environmentColor).complete(state);
                         }
+                        @Override public void onSelectionAdded(ClassicClient.Selection value) {
+                            selection.complete(new SelectionState(value.id(), value.label(),
+                                    value.x1(), value.y1(), value.z1(), value.x2(), value.y2(), value.z2(),
+                                    value.red(), value.green(), value.blue(), value.alpha()));
+                        }
+                        @Override public void onSelectionRemoved(int id) {
+                            removedSelection.complete(id);
+                        }
                         @Override public void onHackControl(
                                 boolean canFly, boolean canNoclip, boolean canSpeed,
                                 boolean canRespawn, boolean canUseThirdPerson, int jumpHeight) {
@@ -364,6 +399,15 @@ public final class Zephyr {
                         "EnvColors decodes the sky color from 16-bit channel fields");
                 check(resetEnvironmentColor.get(5, TimeUnit.SECONDS).reset,
                         "EnvColors resets a channel containing an out-of-range value");
+                SelectionState cuboid = selection.get(5, TimeUnit.SECONDS);
+                check(cuboid.id == 5 && cuboid.label.equals("Protected area")
+                                && cuboid.x1 == -4 && cuboid.y1 == 5 && cuboid.z1 == 6
+                                && cuboid.x2 == 7 && cuboid.y2 == 8 && cuboid.z2 == 9
+                                && cuboid.red == 240 && cuboid.green == 128
+                                && cuboid.blue == 64 && cuboid.alpha == 200,
+                        "SelectionCuboid decodes signed bounds and RGBA");
+                check(removedSelection.get(5, TimeUnit.SECONDS) == 5,
+                        "SelectionCuboid removal decodes its selection ID");
                 HackControl control = hackControl.get(5, TimeUnit.SECONDS);
                 check(control.canFly && control.canNoclip && control.canSpeed
                                 && control.jumpHeight == 64,
@@ -387,6 +431,11 @@ public final class Zephyr {
         byte[] text = value.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
         java.util.Arrays.fill(packet, offset, offset + 64, (byte) ' ');
         System.arraycopy(text, 0, packet, offset, text.length);
+    }
+
+    private static void writeTestU16(byte[] packet, int offset, int value) {
+        packet[offset] = (byte) (value >>> 8);
+        packet[offset + 1] = (byte) value;
     }
 
     private static String readTestString(byte[] packet, int offset, int length) {
@@ -427,6 +476,7 @@ public final class Zephyr {
         private final boolean[] canDeleteBlock = new boolean[256];
         private final Map<Integer, PlayerState> players = new HashMap<>();
         private final Map<Integer, PlayerListEntry> playerList = new TreeMap<>();
+        private final Map<Integer, SelectionBox> selections = new TreeMap<>();
         private final ArrayDeque<String> chat = new ArrayDeque<>();
         private final Block[] hotbar = {
                 Block.GRASS, Block.DIRT, Block.STONE, Block.SAND, Block.WOOD,
@@ -632,6 +682,15 @@ public final class Zephyr {
                                     int variable, int red, int green, int blue, boolean reset) {
                                 onUi(() -> environmentColors[variable] = reset
                                         ? null : new Color(red, green, blue));
+                            }
+
+                            @Override public void onSelectionAdded(ClassicClient.Selection value) {
+                                onUi(() -> selections.put(value.id(), new SelectionBox(value,
+                                        new Color(value.red(), value.green(), value.blue(), value.alpha()))));
+                            }
+
+                            @Override public void onSelectionRemoved(int id) {
+                                onUi(() -> selections.remove(id));
                             }
 
                             @Override public void onHackControl(
@@ -884,7 +943,8 @@ public final class Zephyr {
             Graphics2D g = (Graphics2D) graphics.create();
             g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
             new Renderer(world, x, y + 1.62, z, yaw, pitch, timeOfDay, weatherType,
-                    environmentColors, players.values(), getWidth(), getHeight()).draw(g);
+                    environmentColors, players.values(), selections.values(),
+                    getWidth(), getHeight()).draw(g);
             drawHud(g);
             drawPlayerList(g);
             if (paused) drawPauseMenu(g);
@@ -1099,6 +1159,7 @@ public final class Zephyr {
         private final int weatherType;
         private final Color[] environmentColors;
         private final Iterable<PlayerState> players;
+        private final Iterable<SelectionBox> selections;
         private final int width;
         private final int height;
         private final double focal;
@@ -1106,6 +1167,7 @@ public final class Zephyr {
         Renderer(World world, double cameraX, double cameraY, double cameraZ,
                  double yaw, double pitch, double timeOfDay, int weatherType,
                  Color[] environmentColors, Iterable<PlayerState> players,
+                 Iterable<SelectionBox> selections,
                  int width, int height) {
             this.world = world;
             this.cameraX = cameraX;
@@ -1117,6 +1179,7 @@ public final class Zephyr {
             this.weatherType = weatherType;
             this.environmentColors = environmentColors;
             this.players = players;
+            this.selections = selections;
             this.width = width;
             this.height = height;
             this.focal = Math.min(width, height) * 0.92;
@@ -1205,8 +1268,42 @@ public final class Zephyr {
                 g.drawPolygon(polygon);
             }
             drawWeather(g);
+            drawSelections(g);
             drawPlayers(g);
             drawTarget(g);
+        }
+
+        private void drawSelections(Graphics2D g) {
+            Stroke oldStroke = g.getStroke();
+            Color oldColor = g.getColor();
+            g.setStroke(new BasicStroke(1.5f));
+            for (SelectionBox selection : selections) {
+                double minX = Math.min(selection.x1, selection.x2) - 1.0 / 32.0;
+                double minY = Math.min(selection.y1, selection.y2) - 1.0 / 32.0;
+                double minZ = Math.min(selection.z1, selection.z2) - 1.0 / 32.0;
+                double maxX = Math.max(selection.x1, selection.x2) + 1.0 / 32.0;
+                double maxY = Math.max(selection.y1, selection.y2) + 1.0 / 32.0;
+                double maxZ = Math.max(selection.z1, selection.z2) + 1.0 / 32.0;
+                Point2D.Double[] corners = new Point2D.Double[8];
+                for (int i = 0; i < corners.length; i++) {
+                    double wx = (i & 1) == 0 ? minX : maxX;
+                    double wy = (i & 2) == 0 ? minY : maxY;
+                    double wz = (i & 4) == 0 ? minZ : maxZ;
+                    Point2D.Double[] projected = project(wx, wy, wz);
+                    corners[i] = projected == null ? null : projected[0];
+                }
+                g.setColor(selection.color);
+                for (int i = 0; i < corners.length; i++) {
+                    for (int axis = 0; axis < 3; axis++) {
+                        int bit = 1 << axis;
+                        if ((i & bit) != 0 || corners[i] == null || corners[i | bit] == null) continue;
+                        g.drawLine((int) corners[i].x, (int) corners[i].y,
+                                (int) corners[i | bit].x, (int) corners[i | bit].y);
+                    }
+                }
+            }
+            g.setStroke(oldStroke);
+            g.setColor(oldColor);
         }
 
         private void drawSkyFeatures(Graphics2D g, double daylight) {
@@ -1346,6 +1443,26 @@ public final class Zephyr {
             this.x = x;
             this.y = y;
             this.z = z;
+        }
+    }
+
+    private static final class SelectionBox {
+        final int x1;
+        final int y1;
+        final int z1;
+        final int x2;
+        final int y2;
+        final int z2;
+        final Color color;
+
+        SelectionBox(ClassicClient.Selection selection, Color color) {
+            x1 = selection.x1();
+            y1 = selection.y1();
+            z1 = selection.z1();
+            x2 = selection.x2();
+            y2 = selection.y2();
+            z2 = selection.z2();
+            this.color = color;
         }
     }
 

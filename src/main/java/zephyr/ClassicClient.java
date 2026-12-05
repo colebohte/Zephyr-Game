@@ -26,7 +26,8 @@ final class ClassicClient implements AutoCloseable {
         new CpeExtension("EnvWeatherType", 1),
         new CpeExtension("HackControl", 1),
         new CpeExtension("BlockPermissions", 1),
-        new CpeExtension("EnvColors", 1)
+        new CpeExtension("EnvColors", 1),
+        new CpeExtension("SelectionCuboid", 1)
     };
 
     static {
@@ -58,6 +59,8 @@ final class ClassicClient implements AutoCloseable {
         void onPlayerListRemoved(int id);
         void onWeatherChanged(int weatherType);
         void onEnvironmentColor(int variable, int red, int green, int blue, boolean reset);
+        void onSelectionAdded(Selection selection);
+        void onSelectionRemoved(int id);
         void onHackControl(boolean canFly, boolean canNoclip, boolean canSpeed,
                            boolean canRespawn, boolean canUseThirdPerson, int jumpHeight);
         void onBlockPermissions(int blockId, boolean canPlace, boolean canDelete);
@@ -68,6 +71,8 @@ final class ClassicClient implements AutoCloseable {
     }
 
     record ServerAddress(String host, int port) { }
+    record Selection(int id, String label, int x1, int y1, int z1, int x2, int y2, int z2,
+                     int red, int green, int blue, int alpha) { }
     private record CpeExtension(String name, int version) { }
 
     private final String host;
@@ -200,6 +205,10 @@ final class ClassicClient implements AutoCloseable {
         return (packet[offset] & 0xFF) << 8 | packet[offset + 1] & 0xFF;
     }
 
+    private static int s16(byte[] packet, int offset) {
+        return (short) u16(packet, offset);
+    }
+
     private static int u32(byte[] packet, int offset) {
         return (packet[offset] & 0xFF) << 24 | (packet[offset + 1] & 0xFF) << 16
                 | (packet[offset + 2] & 0xFF) << 8 | packet[offset + 3] & 0xFF;
@@ -301,6 +310,11 @@ final class ClassicClient implements AutoCloseable {
                             packet[5] & 0xFF, packet[7] & 0xFF, reset);
                 }
             }
+            case 0x1A -> listener.onSelectionAdded(new Selection(packet[1] & 0xFF,
+                    readString(packet, 2, 64), s16(packet, 66), s16(packet, 68), s16(packet, 70),
+                    s16(packet, 72), s16(packet, 74), s16(packet, 76),
+                    packet[79] & 0xFF, packet[81] & 0xFF, packet[83] & 0xFF, packet[85] & 0xFF));
+            case 0x1B -> listener.onSelectionRemoved(packet[1] & 0xFF);
             case 0x1F -> {
                 int weather = packet[1] & 0xFF;
                 if (weather > 2) throw new IOException("Server sent an unsupported weather type: " + weather);
