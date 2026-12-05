@@ -111,6 +111,7 @@ public final class Zephyr {
             int red, int green, int blue, int alpha) { }
     private record HotbarUpdate(int slot, int blockId) { }
     private record HeldBlockState(int blockId, boolean canChange) { }
+    private record TextColorState(int code, int red, int green, int blue, int alpha) { }
     private record PlayerListEntry(int id, String name, String listName, String groupName, int groupRank) {
         String displayName() {
             return listName.isBlank() ? name : listName;
@@ -167,6 +168,7 @@ public final class Zephyr {
         check(ClassicClient.packetSize(0x14) == 3 && ClassicClient.packetSize(0x2D) == 3,
                 "held-block and hotbar packets have fixed sizes");
         check(ClassicClient.packetSize(0x2B) == 4, "two-way ping packets carry a 16-bit identifier");
+        check(ClassicClient.packetSize(0x27) == 6, "TextColors packets carry RGBA and a format code");
         byte[] classicChat = ClassicClient.buildChatPackets("hello", false)[0];
         check((classicChat[1] & 0xFF) == 0xFF,
                 "Classic chat identifies the client as entity 255");
@@ -229,6 +231,7 @@ public final class Zephyr {
         CompletableFuture<Integer> removedSelection = new CompletableFuture<>();
         CompletableFuture<HotbarUpdate> hotbarUpdate = new CompletableFuture<>();
         CompletableFuture<HeldBlockState> heldBlock = new CompletableFuture<>();
+        CompletableFuture<TextColorState> textColor = new CompletableFuture<>();
         CompletableFuture<HackControl> hackControl = new CompletableFuture<>();
         CompletableFuture<boolean[]> blockPermissions = new CompletableFuture<>();
         AtomicReference<Throwable> serverFailure = new AtomicReference<>();
@@ -256,15 +259,15 @@ public final class Zephyr {
 
                     byte[] extensionInfo = ClassicClient.readPacket(in);
                     if ((extensionInfo[0] & 0xFF) != 0x10
-                            || extensionInfo[65] != 0 || extensionInfo[66] != 10) {
+                            || extensionInfo[65] != 0 || extensionInfo[66] != 11) {
                         throw new IOException("Client advertised an incorrect CPE extension count");
                     }
                     String[] expectedExtensions = {
                         "ExtPlayerList", "EnvWeatherType", "HackControl", "BlockPermissions",
                         "EnvColors", "SelectionCuboid", "HeldBlock", "SetHotbar",
-                        "TwoWayPing", "LongerMessages"
+                        "TwoWayPing", "LongerMessages", "TextColors"
                     };
-                    int[] expectedVersions = {2, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+                    int[] expectedVersions = {2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
                     for (int i = 0; i < expectedExtensions.length; i++) {
                         byte[] extensionEntry = ClassicClient.readPacket(in);
                         int version = (extensionEntry[65] & 0xFF) << 24
@@ -293,6 +296,7 @@ public final class Zephyr {
                     out.write(new byte[]{0x19, 0, 1, 0, 0, 0, 0, 0});
                     out.write(new byte[]{0x2D, 20, 0});
                     out.write(new byte[]{0x14, 20, 0});
+                    out.write(new byte[]{0x27, (byte) 240, 40, 20, (byte) 255, 'z'});
                     byte[] selectionPacket = new byte[86];
                     selectionPacket[0] = 0x1A;
                     selectionPacket[1] = 5;
@@ -400,6 +404,10 @@ public final class Zephyr {
                         @Override public void onHotbarSlot(int slot, int blockId) {
                             hotbarUpdate.complete(new HotbarUpdate(slot, blockId));
                         }
+                        @Override public void onTextColor(
+                                int code, int red, int green, int blue, int alpha) {
+                            textColor.complete(new TextColorState(code, red, green, blue, alpha));
+                        }
                         @Override public void onHackControl(
                                 boolean canFly, boolean canNoclip, boolean canSpeed,
                                 boolean canRespawn, boolean canUseThirdPerson, int jumpHeight) {
@@ -455,6 +463,11 @@ public final class Zephyr {
                 HeldBlockState held = heldBlock.get(5, TimeUnit.SECONDS);
                 check(held.blockId == 20 && !held.canChange,
                         "HeldBlock applies the server-held block lock");
+                TextColorState colorCode = textColor.get(5, TimeUnit.SECONDS);
+                check(colorCode.code == 'z' && colorCode.red == 240
+                                && colorCode.green == 40 && colorCode.blue == 20
+                                && colorCode.alpha == 255,
+                        "TextColors decodes the custom chat color definition");
                 HackControl control = hackControl.get(5, TimeUnit.SECONDS);
                 check(control.canFly && control.canNoclip && control.canSpeed
                                 && control.jumpHeight == 64,
@@ -492,6 +505,17 @@ public final class Zephyr {
                 java.nio.charset.StandardCharsets.ISO_8859_1);
     }
 
+    private static Map<Character, Color> classicChatColors() {
+        String codes = "0123456789abcdef";
+        int[] rgb = {
+            0x000000, 0x0000AA, 0x00AA00, 0x00AAAA, 0xAA0000, 0xAA00AA, 0xFFAA00, 0xAAAAAA,
+            0x555555, 0x5555FF, 0x55FF55, 0x55FFFF, 0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF
+        };
+        Map<Character, Color> colors = new HashMap<>();
+        for (int i = 0; i < codes.length(); i++) colors.put(codes.charAt(i), new Color(rgb[i]));
+        return colors;
+    }
+
     private static final class GameWindow {
         private final JFrame frame = new JFrame("Zephyr");
         private final GamePanel panel;
@@ -525,6 +549,7 @@ public final class Zephyr {
         private final Map<Integer, PlayerListEntry> playerList = new TreeMap<>();
         private final Map<Integer, SelectionBox> selections = new TreeMap<>();
         private final ArrayDeque<String> chat = new ArrayDeque<>();
+        private final Map<Character, Color> chatColors = new HashMap<>(classicChatColors());
         private final Block[] hotbar = {
                 Block.GRASS, Block.DIRT, Block.STONE, Block.SAND, Block.WOOD,
                 Block.LEAVES, Block.COBBLESTONE, Block.BRICK, Block.GLASS, Block.WATER,
@@ -769,6 +794,12 @@ public final class Zephyr {
                                         hotbar[slot] = Block.fromClassicId(blockId);
                                     }
                                 });
+                            }
+
+                            @Override public void onTextColor(
+                                    int code, int red, int green, int blue, int alpha) {
+                                onUi(() -> chatColors.put((char) code,
+                                        new Color(red, green, blue, alpha)));
                             }
 
                             @Override public void onHackControl(
@@ -1093,11 +1124,11 @@ public final class Zephyr {
             int chatY = height - 90;
             g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 13));
             for (String line : chat) {
+                String plainText = plainChatText(line);
                 g.setColor(new Color(5, 12, 22, 185));
                 g.fillRoundRect(14, chatY - 16, Math.min(width - 28,
-                        g.getFontMetrics().stringWidth(line) + 18), 21, 6, 6);
-                g.setColor(Color.WHITE);
-                g.drawString(line, 22, chatY);
+                        g.getFontMetrics().stringWidth(plainText) + 18), 21, 6, 6);
+                drawColoredChat(g, line, 22, chatY);
                 chatY -= 25;
             }
 
@@ -1122,6 +1153,55 @@ public final class Zephyr {
             g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 12));
             g.setColor(new Color(255, 255, 255, 210));
             g.drawString(hotbar[selected].label, startX, barY - 8);
+        }
+
+        private String plainChatText(String message) {
+            StringBuilder plain = new StringBuilder(message.length());
+            for (int i = 0; i < message.length(); i++) {
+                if (message.charAt(i) == '&' && i + 1 < message.length()) {
+                    char code = message.charAt(i + 1);
+                    if (Character.toLowerCase(code) == 'r' || colorForCode(code) != null) {
+                        i++;
+                        continue;
+                    }
+                }
+                plain.append(message.charAt(i));
+            }
+            return plain.toString();
+        }
+
+        private void drawColoredChat(Graphics2D g, String message, int x, int y) {
+            StringBuilder segment = new StringBuilder();
+            Color color = Color.WHITE;
+            int drawX = x;
+            for (int i = 0; i < message.length(); i++) {
+                if (message.charAt(i) == '&' && i + 1 < message.length()) {
+                    char code = message.charAt(i + 1);
+                    Color next = Character.toLowerCase(code) == 'r' ? Color.WHITE : colorForCode(code);
+                    if (next != null) {
+                        drawX = drawChatSegment(g, segment, drawX, y, color);
+                        segment.setLength(0);
+                        color = next;
+                        i++;
+                        continue;
+                    }
+                }
+                segment.append(message.charAt(i));
+            }
+            drawChatSegment(g, segment, drawX, y, color);
+        }
+
+        private Color colorForCode(char code) {
+            Color color = chatColors.get(code);
+            return color == null ? chatColors.get(Character.toLowerCase(code)) : color;
+        }
+
+        private int drawChatSegment(Graphics2D g, StringBuilder segment, int x, int y, Color color) {
+            if (segment.isEmpty()) return x;
+            g.setColor(color);
+            String text = segment.toString();
+            g.drawString(text, x, y);
+            return x + g.getFontMetrics().stringWidth(text);
         }
 
         private static String slotKey(int index) {
