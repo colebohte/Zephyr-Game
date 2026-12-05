@@ -15,28 +15,37 @@ import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.Polygon;
 import java.awt.RenderingHints;
-import java.awt.image.BufferedImage;
 import java.awt.event.KeyEvent;
 import java.awt.event.KeyListener;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.event.MouseWheelEvent;
 import java.awt.geom.Point2D;
-import java.io.BufferedInputStream;
-import java.io.BufferedOutputStream;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
-import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.List;
 
 public final class Zephyr {
     private Zephyr() { }
@@ -46,8 +55,51 @@ public final class Zephyr {
             runSelfTests();
             return;
         }
-        SwingUtilities.invokeLater(GameWindow::new);
+
+        ConnectionOptions options;
+        try {
+            options = parseArguments(args);
+        } catch (IllegalArgumentException e) {
+            System.err.println(e.getMessage());
+            System.err.println("Usage: Zephyr [--connect <host[:port]|classicube://host[:port]>]"
+                    + " [--username <name>] [--mppass <key>]");
+            return;
+        }
+        SwingUtilities.invokeLater(() -> new GameWindow(options));
     }
+
+    private static ConnectionOptions parseArguments(String[] args) {
+        String address = null;
+        String username = System.getProperty("user.name", "Player");
+        String mppass = "";
+        for (int i = 0; i < args.length; i++) {
+            switch (args[i]) {
+                case "--connect" -> {
+                    if (++i >= args.length) throw new IllegalArgumentException("--connect requires a server address");
+                    address = args[i];
+                }
+                case "--username" -> {
+                    if (++i >= args.length) throw new IllegalArgumentException("--username requires a name");
+                    username = args[i];
+                }
+                case "--mppass" -> {
+                    if (++i >= args.length) throw new IllegalArgumentException("--mppass requires a key");
+                    mppass = args[i];
+                }
+                case "--help", "-h" -> {
+                    throw new IllegalArgumentException("Usage: Zephyr [--connect <host[:port]|classicube://host[:port]>]"
+                            + " [--username <name>] [--mppass <key>]");
+                }
+                default -> throw new IllegalArgumentException("Unknown option: " + args[i]);
+            }
+        }
+        if (address == null) return null;
+        ClassicClient.parseAddress(address);
+        if (username.isBlank()) throw new IllegalArgumentException("Username cannot be empty");
+        return new ConnectionOptions(address, username, mppass);
+    }
+
+    private record ConnectionOptions(String address, String username, String mppass) { }
 
     private static void runSelfTests() {
         World world = new World(32, 24, 32, 8128L);
@@ -78,10 +130,22 @@ public final class Zephyr {
                 "raycast selects a block");
         check(world.raycast(1.5, 20.5, 3.5, 0, 1, 0, 5) == null,
                 "raycast misses empty space");
+        check(ClassicClient.buildLogin("Cole", "key").length == 131,
+                "Classic login packet has protocol 7 framing");
+        check(ClassicClient.buildLogin("Cole", "key")[130] == 0x42,
+                "Classic login advertises CPE support");
+        check(ClassicClient.buildCpeExtInfo("Zephyr", 0).length == 67,
+                "CPE extension info packet has fixed framing");
+        check(ClassicClient.parseAddress("classicube://example.org:25566").port() == 25566,
+                "server URLs parse their explicit port");
+        check(ClassicClient.packetSize(0x03) == 1028, "Classic map chunks use the fixed packet size");
+        check(ClassicClient.packetSize(0x28) == 65, "map URL packets use the unextended CPE size");
+        testClassicServerConnection();
         BufferedImage frame = new BufferedImage(800, 600, BufferedImage.TYPE_INT_ARGB);
         Graphics2D graphics = frame.createGraphics();
         try {
-            new Renderer(world, 16.5, 12.0, 16.5, 0.6, -0.12, 0.25, 800, 600).draw(graphics);
+            new Renderer(world, 16.5, 12.0, 16.5, 0.6, -0.12, 0.25,
+                    List.of(), 800, 600).draw(graphics);
         } finally {
             graphics.dispose();
         }
@@ -120,16 +184,119 @@ public final class Zephyr {
         if (!condition) throw new AssertionError("Failed: " + description);
     }
 
+    private static void testClassicServerConnection() {
+        CompletableFuture<byte[]> loadedMap = new CompletableFuture<>();
+        AtomicReference<Throwable> serverFailure = new AtomicReference<>();
+        try (ServerSocket server = new ServerSocket(0)) {
+            Thread mockServer = new Thread(() -> {
+                try (Socket socket = server.accept()) {
+                    DataInputStream in = new DataInputStream(socket.getInputStream());
+                    DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+                    byte[] login = new byte[131];
+                    in.readFully(login);
+                    if (login[0] != 0 || login[1] != ClassicClient.PROTOCOL_VERSION) {
+                        throw new IOException("Client sent an invalid login packet");
+                    }
+                    byte[] identification = new byte[131];
+                    identification[0] = 0;
+                    identification[1] = ClassicClient.PROTOCOL_VERSION;
+                    writeTestString(identification, 2, "Test server");
+                    writeTestString(identification, 66, "Loopback test");
+                    out.write(identification);
+                    out.write(ClassicClient.buildCpeExtInfo("Test server", 0));
+                    out.flush();
+
+                    byte[] extensionResponse = ClassicClient.readPacket(in);
+                    if ((extensionResponse[0] & 0xFF) != 0x10
+                            || extensionResponse[65] != 0 || extensionResponse[66] != 0) {
+                        throw new IOException("Client did not answer the CPE extension handshake");
+                    }
+
+                    byte[] rawBlocks = {0, 1, 2, 3, 4, 5, 6, 7};
+                    ByteArrayOutputStream compressedBytes = new ByteArrayOutputStream();
+                    try (DataOutputStream compressed = new DataOutputStream(
+                            new java.util.zip.GZIPOutputStream(compressedBytes))) {
+                        compressed.writeInt(rawBlocks.length);
+                        compressed.write(rawBlocks);
+                    }
+                    byte[] compressedMap = compressedBytes.toByteArray();
+                    byte[] levelBegin = {2};
+                    out.write(levelBegin);
+                    byte[] chunk = new byte[1028];
+                    chunk[0] = 3;
+                    chunk[1] = (byte) (compressedMap.length >>> 8);
+                    chunk[2] = (byte) compressedMap.length;
+                    System.arraycopy(compressedMap, 0, chunk, 3, compressedMap.length);
+                    out.write(chunk);
+                    out.write(new byte[]{4, 0, 2, 0, 2, 0, 2});
+                    out.flush();
+                } catch (Throwable e) {
+                    serverFailure.set(e);
+                    loadedMap.completeExceptionally(e);
+                }
+            }, "Zephyr-Protocol-Self-Test");
+            mockServer.setDaemon(true);
+            mockServer.start();
+            ClassicClient client = ClassicClient.connect("127.0.0.1:" + server.getLocalPort(),
+                    "Tester", "", new ClassicClient.Listener() {
+                        @Override public void onStatus(String status) { }
+                        @Override public void onServerInfo(String name, String motd, int userType) { }
+                        @Override public void onWorldLoaded(
+                                int width, int height, int depth, byte[] blocks) {
+                            if (width != 2 || height != 2 || depth != 2) {
+                                loadedMap.completeExceptionally(new AssertionError("Wrong map dimensions"));
+                            } else {
+                                loadedMap.complete(blocks);
+                            }
+                        }
+                        @Override public void onBlockChanged(int x, int y, int z, int block) { }
+                        @Override public void onChat(int playerId, String message) { }
+                        @Override public void onEntityAdded(
+                                int id, String name, int x, int y, int z, int yaw, int pitch) { }
+                        @Override public void onEntityMoved(int id, int x, int y, int z, int yaw, int pitch,
+                                                            boolean relative, boolean hasPosition,
+                                                            boolean hasOrientation) { }
+                        @Override public void onEntityRemoved(int id) { }
+                        @Override public void onDisconnected(String reason) {
+                            if (!loadedMap.isDone()) {
+                                loadedMap.completeExceptionally(new IOException(reason));
+                            }
+                        }
+                    });
+            try {
+                byte[] map = loadedMap.get(5, TimeUnit.SECONDS);
+                check(map.length == 8 && map[0] == 0 && map[7] == 7,
+                        "Classic connection negotiates CPE and decompresses a server map");
+                if (serverFailure.get() != null) {
+                    throw new AssertionError("Mock Classic server failed", serverFailure.get());
+                }
+            } finally {
+                client.close();
+                mockServer.join(2_000);
+            }
+        } catch (Exception e) {
+            throw new AssertionError("Classic protocol loopback test failed", e);
+        }
+    }
+
+    private static void writeTestString(byte[] packet, int offset, String value) {
+        byte[] text = value.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+        java.util.Arrays.fill(packet, offset, offset + 64, (byte) ' ');
+        System.arraycopy(text, 0, packet, offset, text.length);
+    }
+
     private static final class GameWindow {
         private final JFrame frame = new JFrame("Zephyr");
-        private final GamePanel panel = new GamePanel();
+        private final GamePanel panel;
 
-        GameWindow() {
+        GameWindow(ConnectionOptions options) {
+            panel = new GamePanel(options);
             frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
             frame.setContentPane(panel);
             frame.addWindowListener(new java.awt.event.WindowAdapter() {
                 @Override public void windowClosing(java.awt.event.WindowEvent e) {
                     panel.saveWorld();
+                    panel.closeNetwork();
                 }
             });
             frame.pack();
@@ -143,8 +310,10 @@ public final class Zephyr {
     private static final class GamePanel extends JPanel implements KeyListener {
         private static final Path SAVE_FILE = Path.of(
                 System.getProperty("user.home"), ".zephyr", "worlds", "meadow.zph");
-        private final World world;
+        private World world;
         private final boolean[] keys = new boolean[512];
+        private final Map<Integer, PlayerState> players = new HashMap<>();
+        private final ArrayDeque<String> chat = new ArrayDeque<>();
         private final Block[] hotbar = {
                 Block.GRASS, Block.DIRT, Block.STONE, Block.SAND, Block.WOOD,
                 Block.LEAVES, Block.COBBLESTONE, Block.BRICK, Block.GLASS, Block.WATER,
@@ -163,13 +332,17 @@ public final class Zephyr {
         private int lastMouseY = -1;
         private long lastFrameNanos = System.nanoTime();
         private long lastSaveNanos = System.nanoTime();
+        private long lastPositionNanos;
+        private ClassicClient client;
         private boolean creative;
+        private boolean onlineMap;
+        private boolean onlinePositionReady;
         private boolean paused;
         private boolean dayCycle = true;
         private boolean dirty;
         private String status = "Welcome to Zephyr";
 
-        GamePanel() {
+        GamePanel(ConnectionOptions options) {
             GameSave save = null;
             if (Files.exists(SAVE_FILE)) {
                 try {
@@ -231,6 +404,7 @@ public final class Zephyr {
             addMouseWheelListener(mouse);
             timer = new Timer(16, event -> tick());
             timer.start();
+            if (options != null) connect(options);
         }
 
         private void tick() {
@@ -241,8 +415,118 @@ public final class Zephyr {
                 move(dt);
                 if (dayCycle) timeOfDay = (timeOfDay + dt / 240.0) % 1.0;
             }
+            if (client != null && onlinePositionReady && now - lastPositionNanos >= 50_000_000L) {
+                lastPositionNanos = now;
+                try {
+                    client.sendPosition(x, y, z, Math.toDegrees(yaw), Math.toDegrees(pitch));
+                } catch (IOException e) {
+                    status = "Position update failed: " + e.getMessage();
+                }
+            }
             if (dirty && now - lastSaveNanos >= 30_000_000_000L) saveWorld();
             repaint();
+        }
+
+        private void connect(ConnectionOptions options) {
+            try {
+                client = ClassicClient.connect(options.address, options.username, options.mppass,
+                        new ClassicClient.Listener() {
+                            @Override public void onStatus(String message) {
+                                onUi(() -> status = message);
+                            }
+
+                            @Override public void onServerInfo(String name, String motd, int userType) {
+                                onUi(() -> status = name + " — " + motd);
+                            }
+
+                            @Override public void onWorldLoaded(
+                                    int width, int height, int depth, byte[] blocks) {
+                                onUi(() -> {
+                                    world = World.fromClassicMap(width, height, depth, blocks);
+                                    x = width / 2.0;
+                                    z = depth / 2.0;
+                                    y = world.heightAt((int) x, (int) z) + 1.01;
+                                    onlineMap = true;
+                                    dirty = false;
+                                    status = "Connected to multiplayer world";
+                                });
+                            }
+
+                            @Override public void onBlockChanged(int bx, int by, int bz, int block) {
+                                onUi(() -> world.set(bx, by, bz, Block.fromClassicId(block)));
+                            }
+
+                            @Override public void onChat(int playerId, String message) {
+                                onUi(() -> {
+                                    if (chat.size() >= 6) chat.removeFirst();
+                                    chat.addLast(message);
+                                });
+                            }
+
+                            @Override public void onEntityAdded(
+                                    int id, String name, int bx, int by, int bz, int playerYaw, int playerPitch) {
+                                onUi(() -> {
+                                    PlayerState player = new PlayerState(id, name, bx / 32.0,
+                                            (by - 51) / 32.0, bz / 32.0);
+                                    if (id == 255) {
+                                        x = player.x;
+                                        y = player.y;
+                                        z = player.z;
+                                        onlinePositionReady = true;
+                                    } else {
+                                        players.put(id, player);
+                                    }
+                                });
+                            }
+
+                            @Override public void onEntityMoved(
+                                    int id, int bx, int by, int bz, int playerYaw, int playerPitch,
+                                    boolean relative, boolean hasPosition, boolean hasOrientation) {
+                                onUi(() -> {
+                                    if (id == 255) {
+                                        if (hasPosition) {
+                                            x = relative ? x + bx / 32.0 : bx / 32.0;
+                                            y = relative ? y + by / 32.0 : (by - 51) / 32.0;
+                                            z = relative ? z + bz / 32.0 : bz / 32.0;
+                                        }
+                                        if (hasOrientation) {
+                                            yaw = playerYaw * Math.PI * 2.0 / 256.0;
+                                            pitch = playerPitch * Math.PI * 2.0 / 256.0;
+                                        }
+                                    } else {
+                                        PlayerState player = players.get(id);
+                                        if (player != null && hasPosition) {
+                                            player.x = relative ? player.x + bx / 32.0 : bx / 32.0;
+                                            player.y = relative ? player.y + by / 32.0 : (by - 51) / 32.0;
+                                            player.z = relative ? player.z + bz / 32.0 : bz / 32.0;
+                                        }
+                                    }
+                                });
+                            }
+
+                            @Override public void onEntityRemoved(int id) {
+                                onUi(() -> players.remove(id));
+                            }
+
+                            @Override public void onDisconnected(String reason) {
+                                onUi(() -> status = "Disconnected: " + reason);
+                            }
+                        });
+                status = "Connecting to " + options.address;
+            } catch (IllegalArgumentException e) {
+                status = "Invalid server address: " + e.getMessage();
+            }
+        }
+
+        private void onUi(Runnable action) {
+            SwingUtilities.invokeLater(() -> {
+                action.run();
+                repaint();
+            });
+        }
+
+        private void closeNetwork() {
+            if (client != null) client.close();
         }
 
         private void move(double dt) {
@@ -315,6 +599,10 @@ public final class Zephyr {
         }
 
         private void editTarget(boolean place) {
+            if (client != null && !onlineMap) {
+                status = "Wait for the server map before editing";
+                return;
+            }
             double eyeY = y + 1.62;
             Hit hit = world.raycast(x, eyeY, z, Math.sin(yaw) * Math.cos(pitch),
                     Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch), 7.0);
@@ -323,16 +611,32 @@ public final class Zephyr {
                 if (hit.previous == null) return;
                 Block block = hotbar[selected];
                 if (!collides(hit.previous.x + 0.5, hit.previous.y, hit.previous.z + 0.5)) {
-                    world.set(hit.previous.x, hit.previous.y, hit.previous.z, block);
-                    dirty = true;
+                    updateBlock(hit.previous.x, hit.previous.y, hit.previous.z, block, true);
                 }
             } else {
-                world.set(hit.x, hit.y, hit.z, Block.AIR);
+                updateBlock(hit.x, hit.y, hit.z, hotbar[selected], false);
+            }
+        }
+
+        private void updateBlock(int bx, int by, int bz, Block block, boolean place) {
+            if (client != null) {
+                try {
+                    client.sendBlockChange(bx, by, bz, place, block.classicId());
+                } catch (IOException e) {
+                    status = "Block update failed: " + e.getMessage();
+                }
+            } else {
+                world.set(bx, by, bz, place ? block : Block.AIR);
                 dirty = true;
             }
         }
 
         private void saveWorld() {
+            if (client != null) {
+                status = "Multiplayer worlds are saved by the server";
+                repaint();
+                return;
+            }
             try {
                 world.save(SAVE_FILE, x, y, z, yaw, pitch, creative, timeOfDay, selected, dayCycle);
                 dirty = false;
@@ -384,7 +688,7 @@ public final class Zephyr {
             super.paintComponent(graphics);
             Graphics2D g = (Graphics2D) graphics.create();
             g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            new Renderer(world, x, y + 1.62, z, yaw, pitch, timeOfDay,
+            new Renderer(world, x, y + 1.62, z, yaw, pitch, timeOfDay, players.values(),
                     getWidth(), getHeight()).draw(g);
             drawHud(g);
             if (paused) drawPauseMenu(g);
@@ -410,6 +714,16 @@ public final class Zephyr {
             g.drawString("WASD move  |  SPACE jump / fly  |  drag to look", 30, 61);
             g.drawString("Mine/place: mouse  |  1-0, -, =, [ or wheel: blocks", 30, 79);
             g.drawString(creative ? "CREATIVE FLIGHT" : status, 30, 99);
+            int chatY = height - 90;
+            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 13));
+            for (String line : chat) {
+                g.setColor(new Color(5, 12, 22, 185));
+                g.fillRoundRect(14, chatY - 16, Math.min(width - 28,
+                        g.getFontMetrics().stringWidth(line) + 18), 21, 6, 6);
+                g.setColor(Color.WHITE);
+                g.drawString(line, 22, chatY);
+                chatY -= 25;
+            }
 
             int cell = 48;
             int gap = 5;
@@ -502,6 +816,17 @@ public final class Zephyr {
                 velocityY = 0;
                 status = creative ? "Creative flight enabled" : "Creative flight disabled";
             }
+            if (code == KeyEvent.VK_T && client != null) {
+                String message = JOptionPane.showInputDialog(this, "Message", "Chat",
+                        JOptionPane.PLAIN_MESSAGE);
+                if (message != null && !message.isBlank()) {
+                    try {
+                        client.sendChat(message);
+                    } catch (IOException ex) {
+                        status = "Chat send failed: " + ex.getMessage();
+                    }
+                }
+            }
         }
 
         @Override public void keyReleased(KeyEvent e) {
@@ -532,12 +857,14 @@ public final class Zephyr {
         private final double yaw;
         private final double pitch;
         private final double timeOfDay;
+        private final Iterable<PlayerState> players;
         private final int width;
         private final int height;
         private final double focal;
 
         Renderer(World world, double cameraX, double cameraY, double cameraZ,
-                 double yaw, double pitch, double timeOfDay, int width, int height) {
+                 double yaw, double pitch, double timeOfDay, Iterable<PlayerState> players,
+                 int width, int height) {
             this.world = world;
             this.cameraX = cameraX;
             this.cameraY = cameraY;
@@ -545,6 +872,7 @@ public final class Zephyr {
             this.yaw = yaw;
             this.pitch = pitch;
             this.timeOfDay = timeOfDay;
+            this.players = players;
             this.width = width;
             this.height = height;
             this.focal = Math.min(width, height) * 0.92;
@@ -616,7 +944,26 @@ public final class Zephyr {
                 g.setColor(new Color(22, 35, 40, 35));
                 g.drawPolygon(polygon);
             }
+            drawPlayers(g);
             drawTarget(g);
+        }
+
+        private void drawPlayers(Graphics2D g) {
+            for (PlayerState player : players) {
+                double dx = player.x - cameraX;
+                double dy = player.y + 1.6 - cameraY;
+                double dz = player.z - cameraZ;
+                if (dx * dx + dy * dy + dz * dz > 1600) continue;
+                Point2D.Double[] projected = project(player.x, player.y + 1.6, player.z);
+                if (projected == null) continue;
+                int px = (int) projected[0].x;
+                int py = (int) projected[0].y;
+                g.setColor(new Color(239, 177, 108, 225));
+                g.fillOval(px - 6, py - 6, 12, 12);
+                g.setColor(Color.WHITE);
+                g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 12));
+                g.drawString(player.name, px + 9, py - 5);
+            }
         }
 
         private void drawTarget(Graphics2D g) {
@@ -685,6 +1032,22 @@ public final class Zephyr {
         }
     }
 
+    private static final class PlayerState {
+        final int id;
+        final String name;
+        double x;
+        double y;
+        double z;
+
+        PlayerState(int id, String name, double x, double y, double z) {
+            this.id = id;
+            this.name = name;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+        }
+    }
+
     private enum Block {
         AIR(false, new Color(0, 0, 0), "Air"),
         GRASS(true, new Color(94, 160, 77), "Grass"),
@@ -716,6 +1079,48 @@ public final class Zephyr {
             this.color = color;
             this.label = label;
             this.ore = ore;
+        }
+
+        int classicId() {
+            return switch (this) {
+                case AIR -> 0;
+                case STONE -> 1;
+                case GRASS -> 2;
+                case DIRT -> 3;
+                case COBBLESTONE -> 4;
+                case WOOD -> 17;
+                case LEAVES -> 18;
+                case SAND -> 12;
+                case WATER -> 8;
+                case GLASS -> 20;
+                case BRICK -> 45;
+                case COAL_ORE -> 16;
+                case IRON_ORE -> 15;
+                case CRYSTAL_ORE -> 14;
+                case SNOW -> 36;
+            };
+        }
+
+        static Block fromClassicId(int id) {
+            return switch (id) {
+                case 0 -> AIR;
+                case 1, 7 -> STONE;
+                case 2 -> GRASS;
+                case 3, 13 -> DIRT;
+                case 4 -> COBBLESTONE;
+                case 5, 17 -> WOOD;
+                case 6, 18 -> LEAVES;
+                case 8, 9 -> WATER;
+                case 10, 11 -> BRICK;
+                case 12 -> SAND;
+                case 14 -> CRYSTAL_ORE;
+                case 15 -> IRON_ORE;
+                case 16 -> COAL_ORE;
+                case 20 -> GLASS;
+                case 45 -> BRICK;
+                case 36 -> SNOW;
+                default -> STONE;
+            };
         }
     }
 
@@ -766,6 +1171,28 @@ public final class Zephyr {
             carveCaves(seed);
             addOres(seed);
             addTrees(seed);
+        }
+
+        static World fromClassicMap(int width, int height, int depth, byte[] rawBlocks) {
+            long volume = (long) width * height * depth;
+            if (width < 1 || height < 1 || depth < 1 || volume != rawBlocks.length
+                    || volume > 16_777_216L) {
+                throw new IllegalArgumentException("Invalid Classic map dimensions");
+            }
+            World world = new World(width, height, depth, 0, false);
+            for (int by = 0; by < height; by++) {
+                for (int bz = 0; bz < depth; bz++) {
+                    for (int bx = 0; bx < width; bx++) {
+                        int index = (by * depth + bz) * width + bx;
+                        Block block = Block.fromClassicId(rawBlocks[index] & 0xFF);
+                        world.blocks[bx][by][bz] = block;
+                        if (block.solid && by > world.heights[bx][bz]) {
+                            world.heights[bx][bz] = by;
+                        }
+                    }
+                }
+            }
+            return world;
         }
 
         private void carveCaves(long seed) {

@@ -1,6 +1,6 @@
 # Zephyr
 
-Zephyr is a small, standalone Java voxel sandbox. It is an independent implementation, with original code and no bundled game assets or external libraries.
+Zephyr is a Java voxel game and an ongoing ClassiCube client port. It currently supports local sandbox play and an initial subset of the Classic multiplayer protocol, including login, map transfer, block updates, chat, and player movement. CPE extensions are negotiated but not yet implemented.
 
 ## Requirements
 
@@ -14,6 +14,14 @@ On Windows, double-click `run.bat`, or run these commands from this folder:
 .\build.bat
 java -cp out zephyr.Zephyr
 ```
+
+Connect to a Classic server with:
+
+```powershell
+.\run.bat --connect classicube://example.org --username Player --mppass <key>
+```
+
+The `--mppass` option is optional for servers that do not require it. You can also use `--connect host[:port]`.
 
 Run the built-in checks without opening a window:
 
@@ -37,4 +45,4 @@ java -cp out zephyr.Zephyr --self-test
 
 The world is generated locally and saved periodically after edits and when you quit. Use the pause menu to save, toggle creative flight or the day/night cycle, or save and quit. Press **F5** to save at any time. World saves are stored in `.zephyr/worlds/meadow.zph` in your home folder.
 
-Worlds have rolling grasslands, sandy shores, lakes, snowy hills, trees, underground caves, and mineable coal, iron, and crystal ore. A gold outline shows the block under your crosshair. There is no network connection or account requirement.
+Worlds have rolling grasslands, sandy shores, lakes, snowy hills, trees, underground caves, and mineable coal, iron, and crystal ore. A gold outline shows the block under your crosshair. The multiplayer implementation is in progress and does not yet support the complete Classic/CPE feature set.
