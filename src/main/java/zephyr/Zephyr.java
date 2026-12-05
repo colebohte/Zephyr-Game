@@ -15,6 +15,7 @@ import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.Polygon;
 import java.awt.RenderingHints;
+import java.awt.image.BufferedImage;
 import java.awt.event.KeyEvent;
 import java.awt.event.KeyListener;
 import java.awt.event.MouseAdapter;
@@ -30,6 +31,7 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Random;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 import java.util.ArrayList;
@@ -52,32 +54,58 @@ public final class Zephyr {
         check(world.get(16, 0, 16) != Block.AIR, "generated terrain has a solid base");
         boolean hasWater = false;
         boolean hasSnow = false;
+        boolean hasOre = false;
+        boolean hasCave = false;
         for (int bx = 0; bx < world.width; bx++) {
             for (int by = 0; by < world.height; by++) {
                 for (int bz = 0; bz < world.depth; bz++) {
                     hasWater |= world.get(bx, by, bz) == Block.WATER;
                     hasSnow |= world.get(bx, by, bz) == Block.SNOW;
+                    hasOre |= world.get(bx, by, bz).ore;
+                    hasCave |= by > 1 && world.get(bx, by, bz) == Block.AIR
+                            && world.get(bx, by + 1, bz).solid;
                 }
             }
         }
         check(hasWater && hasSnow, "generated world includes lakes and snowy hills");
+        check(hasOre && hasCave, "generated world includes underground caves and ore");
         world.set(3, 20, 3, Block.STONE);
         check(world.get(3, 20, 3) == Block.STONE, "blocks can be placed");
+        world.set(4, 20, 3, Block.CRYSTAL_ORE);
+        check(world.get(4, 20, 3).ore, "ore blocks can be placed");
         check(world.get(-1, 5, 3) == Block.AIR, "out-of-bounds blocks are air");
         check(world.raycast(1.5, 20.5, 3.5, 1, 0, 0, 5).block == Block.STONE,
                 "raycast selects a block");
         check(world.raycast(1.5, 20.5, 3.5, 0, 1, 0, 5) == null,
                 "raycast misses empty space");
+        BufferedImage frame = new BufferedImage(800, 600, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D graphics = frame.createGraphics();
+        try {
+            new Renderer(world, 16.5, 12.0, 16.5, 0.6, -0.12, 0.25, 800, 600).draw(graphics);
+        } finally {
+            graphics.dispose();
+        }
+        int terrainPixels = 0;
+        for (int py = 0; py < frame.getHeight(); py++) {
+            for (int px = 0; px < frame.getWidth(); px++) {
+                Color pixel = new Color(frame.getRGB(px, py), true);
+                if (pixel.getGreen() > pixel.getRed() * 1.2
+                        && pixel.getGreen() > pixel.getBlue() * 1.2) terrainPixels++;
+            }
+        }
+        check(terrainPixels > 500, "world renderer draws terrain");
         Path saveFile;
         try {
             saveFile = Files.createTempFile("zephyr-self-test-", ".zph");
             try {
-                world.save(saveFile, 2.5, 10.0, 4.5, 1.25, -0.3, true, 0.4, 2, true);
+                world.save(saveFile, 2.5, 10.0, 4.5, 1.25, -0.3, true, 0.4, 12, true);
                 GameSave saved = GameSave.load(saveFile);
                 check(saved.world.get(3, 20, 3) == Block.STONE, "saved worlds keep placed blocks");
+                check(saved.world.get(4, 20, 3) == Block.CRYSTAL_ORE,
+                        "saved worlds keep new ore blocks");
                 check(saved.x == 2.5 && saved.z == 4.5 && saved.creative,
                         "saved worlds keep player state");
-                check(saved.selected == 2 && saved.timeOfDay == 0.4 && saved.dayCycle,
+                check(saved.selected == 12 && saved.timeOfDay == 0.4 && saved.dayCycle,
                         "saved worlds keep gameplay settings");
             } finally {
                 Files.deleteIfExists(saveFile);
@@ -119,7 +147,8 @@ public final class Zephyr {
         private final boolean[] keys = new boolean[512];
         private final Block[] hotbar = {
                 Block.GRASS, Block.DIRT, Block.STONE, Block.SAND, Block.WOOD,
-                Block.LEAVES, Block.COBBLESTONE, Block.BRICK, Block.GLASS, Block.WATER
+                Block.LEAVES, Block.COBBLESTONE, Block.BRICK, Block.GLASS, Block.WATER,
+                Block.COAL_ORE, Block.IRON_ORE, Block.CRYSTAL_ORE
         };
         private final Timer timer;
         private double x;
@@ -379,7 +408,7 @@ public final class Zephyr {
             g.drawString("Z E P H Y R", 30, 40);
             g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 12));
             g.drawString("WASD move  |  SPACE jump / fly  |  drag to look", 30, 61);
-            g.drawString("Mine/place: mouse  |  1-9, 0 or wheel: blocks", 30, 79);
+            g.drawString("Mine/place: mouse  |  1-0, -, =, [ or wheel: blocks", 30, 79);
             g.drawString(creative ? "CREATIVE FLIGHT" : status, 30, 99);
 
             int cell = 48;
@@ -398,11 +427,17 @@ public final class Zephyr {
                 g.fillRect(bx + 13, barY + 10, 22, 22);
                 g.setColor(i == selected ? Color.DARK_GRAY : Color.WHITE);
                 g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 11));
-                g.drawString(Integer.toString((i + 1) % 10), bx + 4, barY + 14);
+                g.drawString(slotKey(i), bx + 4, barY + 14);
             }
             g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 12));
             g.setColor(new Color(255, 255, 255, 210));
             g.drawString(hotbar[selected].label, startX, barY - 8);
+        }
+
+        private static String slotKey(int index) {
+            if (index < 9) return Integer.toString(index + 1);
+            if (index == 9) return "0";
+            return index == 10 ? "-" : index == 11 ? "=" : "[";
         }
 
         private void drawPauseMenu(Graphics2D g) {
@@ -459,6 +494,9 @@ public final class Zephyr {
             if (code < keys.length) keys[code] = true;
             if (code >= KeyEvent.VK_1 && code <= KeyEvent.VK_9) selected = code - KeyEvent.VK_1;
             if (code == KeyEvent.VK_0) selected = 9;
+            if (code == KeyEvent.VK_MINUS) selected = 10;
+            if (code == KeyEvent.VK_EQUALS) selected = 11;
+            if (code == KeyEvent.VK_OPEN_BRACKET) selected = 12;
             if (code == KeyEvent.VK_G) {
                 creative = !creative;
                 velocityY = 0;
@@ -578,6 +616,34 @@ public final class Zephyr {
                 g.setColor(new Color(22, 35, 40, 35));
                 g.drawPolygon(polygon);
             }
+            drawTarget(g);
+        }
+
+        private void drawTarget(Graphics2D g) {
+            double directionX = Math.sin(yaw) * Math.cos(pitch);
+            double directionY = Math.sin(pitch);
+            double directionZ = Math.cos(yaw) * Math.cos(pitch);
+            Hit hit = world.raycast(cameraX, cameraY, cameraZ,
+                    directionX, directionY, directionZ, 7.0);
+            if (hit == null) return;
+            Point2D.Double[] corners = new Point2D.Double[8];
+            for (int i = 0; i < corners.length; i++) {
+                Point2D.Double[] projected = project(hit.x + (i & 1), hit.y + ((i >> 1) & 1),
+                        hit.z + ((i >> 2) & 1));
+                if (projected == null) return;
+                corners[i] = projected[0];
+            }
+            g.setColor(new Color(255, 227, 120, 220));
+            g.setStroke(new BasicStroke(2));
+            for (int i = 0; i < corners.length; i++) {
+                for (int axis = 0; axis < 3; axis++) {
+                    int other = i ^ (1 << axis);
+                    if (i < other) {
+                        g.drawLine((int) corners[i].x, (int) corners[i].y,
+                                (int) corners[other].x, (int) corners[other].y);
+                    }
+                }
+            }
         }
 
         private Point2D.Double[] project(double wx, double wy, double wz) {
@@ -631,16 +697,25 @@ public final class Zephyr {
         BRICK(true, new Color(164, 83, 64), "Brick"),
         GLASS(true, new Color(176, 215, 225, 175), "Glass"),
         WATER(false, new Color(43, 119, 205, 165), "Water"),
-        SNOW(true, new Color(231, 238, 241), "Snow");
+        SNOW(true, new Color(231, 238, 241), "Snow"),
+        COAL_ORE(true, new Color(62, 66, 68), "Coal Ore", true),
+        IRON_ORE(true, new Color(180, 119, 91), "Iron Ore", true),
+        CRYSTAL_ORE(true, new Color(84, 191, 194), "Crystal Ore", true);
 
         final boolean solid;
         final Color color;
         final String label;
+        final boolean ore;
 
         Block(boolean solid, Color color, String label) {
+            this(solid, color, label, false);
+        }
+
+        Block(boolean solid, Color color, String label, boolean ore) {
             this.solid = solid;
             this.color = color;
             this.label = label;
+            this.ore = ore;
         }
     }
 
@@ -688,7 +763,62 @@ public final class Zephyr {
                     }
                 }
             }
+            carveCaves(seed);
+            addOres(seed);
             addTrees(seed);
+        }
+
+        private void carveCaves(long seed) {
+            Random random = new Random(seed ^ 0x5DEECE66DL);
+            int tunnels = Math.max(5, width * depth / 180);
+            for (int tunnel = 0; tunnel < tunnels; tunnel++) {
+                int bx = 2 + random.nextInt(Math.max(1, width - 4));
+                int bz = 2 + random.nextInt(Math.max(1, depth - 4));
+                int by = 2 + random.nextInt(Math.max(1, Math.min(5, height - 4)));
+                int length = 12 + random.nextInt(16);
+                for (int step = 0; step < length; step++) {
+                    int radius = random.nextInt(5) == 0 ? 2 : 1;
+                    for (int dx = -radius; dx <= radius; dx++) {
+                        for (int dy = -radius; dy <= radius; dy++) {
+                            for (int dz = -radius; dz <= radius; dz++) {
+                                if (dx * dx + dy * dy + dz * dz > radius * radius + 1) continue;
+                                int tx = bx + dx;
+                                int ty = by + dy;
+                                int tz = bz + dz;
+                                if (ty > 1 && tx > 0 && tz > 0 && tx < width - 1
+                                        && tz < depth - 1 && ty < heights[tx][tz] - 3
+                                        && get(tx, ty, tz) == Block.STONE) {
+                                    set(tx, ty, tz, Block.AIR);
+                                }
+                            }
+                        }
+                    }
+                    bx = clamp(bx + random.nextInt(3) - 1, 2, width - 3);
+                    bz = clamp(bz + random.nextInt(3) - 1, 2, depth - 3);
+                    by = clamp(by + random.nextInt(3) - 1, 2, Math.min(8, height - 4));
+                }
+            }
+        }
+
+        private void addOres(long seed) {
+            Random random = new Random(seed ^ 0x2C9277B5L);
+            addOreVeins(random, Block.COAL_ORE, 20, 6);
+            addOreVeins(random, Block.IRON_ORE, 13, 5);
+            addOreVeins(random, Block.CRYSTAL_ORE, 7, 4);
+        }
+
+        private void addOreVeins(Random random, Block ore, int veins, int veinLength) {
+            for (int vein = 0; vein < veins; vein++) {
+                int bx = 1 + random.nextInt(Math.max(1, width - 2));
+                int bz = 1 + random.nextInt(Math.max(1, depth - 2));
+                int by = 1 + random.nextInt(Math.max(1, Math.min(10, height - 2)));
+                for (int step = 0; step < veinLength; step++) {
+                    if (get(bx, by, bz) == Block.STONE) set(bx, by, bz, ore);
+                    bx = clamp(bx + random.nextInt(3) - 1, 1, width - 2);
+                    bz = clamp(bz + random.nextInt(3) - 1, 1, depth - 2);
+                    by = clamp(by + random.nextInt(3) - 1, 1, height - 2);
+                }
+            }
         }
 
         private void addTrees(long seed) {
@@ -800,7 +930,7 @@ public final class Zephyr {
                         || z < 0 || z >= depth || !Double.isFinite(y) || y < 0 || y > height - 1.8
                         || !Double.isFinite(yaw) || !Double.isFinite(pitch)
                         || !Double.isFinite(timeOfDay) || timeOfDay < 0 || timeOfDay >= 1
-                        || selected < 0 || selected >= 10) {
+                        || selected < 0 || selected >= 13) {
                     throw new IOException("Invalid player settings in save");
                 }
                 World world = new World(width, height, depth, seed, false);
@@ -840,7 +970,7 @@ public final class Zephyr {
                 int bx = (int) Math.floor(rx);
                 int by = (int) Math.floor(ry);
                 int bz = (int) Math.floor(rz);
-                if (get(bx, by, bz).solid) {
+                if (get(bx, by, bz).solid || get(bx, by, bz) == Block.WATER) {
                     return new Hit(bx, by, bz, get(bx, by, bz),
                             new Cell(previousX, previousY, previousZ));
                 }
@@ -912,6 +1042,10 @@ public final class Zephyr {
     }
 
     private static double clamp(double value, double min, double max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
+    private static int clamp(int value, int min, int max) {
         return Math.max(min, Math.min(max, value));
     }
 }
