@@ -101,6 +101,7 @@ final class ClassicClient implements AutoCloseable {
     private boolean clientExtensionsSent;
     private boolean serverSupportsLongerMessages;
     private boolean serverSupportsPlayerClick;
+    private boolean serverSupportsHeldBlock;
     private boolean serverSupportsExtEntityPositions;
     private boolean serverSupportsExtEntityTeleport;
     private ByteArrayOutputStream compressedMap;
@@ -374,6 +375,9 @@ final class ClassicClient implements AutoCloseable {
                 if (extensionName.equalsIgnoreCase("ExtEntityTeleport") && u32(packet, 65) >= 1) {
                     serverSupportsExtEntityTeleport = true;
                 }
+                if (extensionName.equalsIgnoreCase("HeldBlock") && u32(packet, 65) >= 1) {
+                    serverSupportsHeldBlock = true;
+                }
                 serverExtensionsRemaining--;
                 sendClientExtensionsIfReady();
             }
@@ -493,16 +497,22 @@ final class ClassicClient implements AutoCloseable {
         send(packet);
     }
 
-    void sendPosition(double x, double y, double z, double yaw, double pitch) throws IOException {
-        byte[] packet = ByteBuffer.allocate(10).order(ByteOrder.BIG_ENDIAN)
-                .put((byte) 0x08).put((byte) 0xFF)
-                .putShort((short) ((int) (x * 32)))
-                .putShort((short) ((int) (y * 32) + 51))
-                .putShort((short) ((int) (z * 32)))
-                .put((byte) ((int) (yaw * 256.0 / 360.0) & 0xFF))
-                .put((byte) ((int) (pitch * 256.0 / 360.0) & 0xFF))
-                .array();
-        send(packet);
+    void sendPosition(double x, double y, double z, double yaw, double pitch, int heldBlockId)
+            throws IOException {
+        ByteBuffer packet = ByteBuffer.allocate(serverSupportsExtEntityPositions ? 16 : 10)
+                .order(ByteOrder.BIG_ENDIAN)
+                .put((byte) 0x08).put((byte) (serverSupportsHeldBlock ? heldBlockId : 0xFF));
+        int fixedX = (int) (x * 32);
+        int fixedY = (int) (y * 32) + 51;
+        int fixedZ = (int) (z * 32);
+        if (serverSupportsExtEntityPositions) {
+            packet.putInt(fixedX).putInt(fixedY).putInt(fixedZ);
+        } else {
+            packet.putShort((short) fixedX).putShort((short) fixedY).putShort((short) fixedZ);
+        }
+        packet.put((byte) ((int) (yaw * 256.0 / 360.0) & 0xFF))
+                .put((byte) ((int) (pitch * 256.0 / 360.0) & 0xFF));
+        send(packet.array());
     }
 
     private synchronized void send(byte[] packet) throws IOException {

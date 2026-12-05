@@ -261,13 +261,14 @@ public final class Zephyr {
                     writeTestString(identification, 2, "Test server");
                     writeTestString(identification, 66, "Loopback test");
                     out.write(identification);
-                    out.write(ClassicClient.buildCpeExtInfo("Test server", 6));
+                    out.write(ClassicClient.buildCpeExtInfo("Test server", 7));
                     out.write(ClassicClient.buildCpeExtEntry("ExtPlayerList", 2));
                     out.write(ClassicClient.buildCpeExtEntry("TwoWayPing", 1));
                     out.write(ClassicClient.buildCpeExtEntry("LongerMessages", 1));
                     out.write(ClassicClient.buildCpeExtEntry("PlayerClick", 1));
                     out.write(ClassicClient.buildCpeExtEntry("ExtEntityPositions", 1));
                     out.write(ClassicClient.buildCpeExtEntry("ExtEntityTeleport", 1));
+                    out.write(ClassicClient.buildCpeExtEntry("HeldBlock", 1));
                     out.flush();
 
                     byte[] extensionInfo = ClassicClient.readPacket(in);
@@ -405,6 +406,15 @@ public final class Zephyr {
                             || clickRelease[1] != 1 || clickRelease[2] != 1) {
                         throw new IOException("PlayerClick press/release packets were incorrectly encoded");
                     }
+                    byte[] position = new byte[16];
+                    in.readFully(position);
+                    if ((position[0] & 0xFF) != 0x08 || position[1] != 10
+                            || readTestI32(position, 2) != 96_000
+                            || readTestI32(position, 6) != 128_051
+                            || readTestI32(position, 10) != 160_000
+                            || (position[14] & 0xFF) != 64 || (position[15] & 0xFF) != 32) {
+                        throw new IOException("Extended player position was incorrectly encoded");
+                    }
                 } catch (Throwable e) {
                     serverFailure.set(e);
                     loadedMap.completeExceptionally(e);
@@ -517,6 +527,7 @@ public final class Zephyr {
                         255, 1, 2, 3, 4);
                 client.sendPlayerClick(1, false, Math.PI / 2, Math.PI / 4,
                         255, 1, 2, 3, 4);
+                client.sendPosition(3_000, 4_000, 5_000, 90, 45, 10);
                 PlayerListEntry player = listedPlayer.get(5, TimeUnit.SECONDS);
                 check(player.id == 42 && player.name.equals("Player42")
                                 && player.listName.equals("Builder")
@@ -591,6 +602,11 @@ public final class Zephyr {
 
     private static int readTestU16(byte[] packet, int offset) {
         return (packet[offset] & 0xFF) << 8 | packet[offset + 1] & 0xFF;
+    }
+
+    private static int readTestI32(byte[] packet, int offset) {
+        return (packet[offset] & 0xFF) << 24 | (packet[offset + 1] & 0xFF) << 16
+                | (packet[offset + 2] & 0xFF) << 8 | packet[offset + 3] & 0xFF;
     }
 
     private static String readTestString(byte[] packet, int offset, int length) {
@@ -772,7 +788,8 @@ public final class Zephyr {
             if (client != null && onlinePositionReady && now - lastPositionNanos >= 50_000_000L) {
                 lastPositionNanos = now;
                 try {
-                    client.sendPosition(x, y, z, Math.toDegrees(yaw), Math.toDegrees(pitch));
+                    client.sendPosition(x, y, z, Math.toDegrees(yaw), Math.toDegrees(pitch),
+                            hotbarBlockIds[selected]);
                 } catch (IOException e) {
                     status = "Position update failed: " + e.getMessage();
                 }
