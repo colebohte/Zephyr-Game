@@ -1,6 +1,7 @@
 package zephyr;
 
 import javax.swing.JFrame;
+import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.SwingUtilities;
 import javax.swing.Timer;
@@ -8,6 +9,7 @@ import java.awt.BasicStroke;
 import java.awt.Color;
 import java.awt.Dimension;
 import java.awt.Font;
+import java.awt.FontMetrics;
 import java.awt.GradientPaint;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
@@ -19,6 +21,17 @@ import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.event.MouseWheelEvent;
 import java.awt.geom.Point2D;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -37,6 +50,17 @@ public final class Zephyr {
     private static void runSelfTests() {
         World world = new World(32, 24, 32, 8128L);
         check(world.get(16, 0, 16) != Block.AIR, "generated terrain has a solid base");
+        boolean hasWater = false;
+        boolean hasSnow = false;
+        for (int bx = 0; bx < world.width; bx++) {
+            for (int by = 0; by < world.height; by++) {
+                for (int bz = 0; bz < world.depth; bz++) {
+                    hasWater |= world.get(bx, by, bz) == Block.WATER;
+                    hasSnow |= world.get(bx, by, bz) == Block.SNOW;
+                }
+            }
+        }
+        check(hasWater && hasSnow, "generated world includes lakes and snowy hills");
         world.set(3, 20, 3, Block.STONE);
         check(world.get(3, 20, 3) == Block.STONE, "blocks can be placed");
         check(world.get(-1, 5, 3) == Block.AIR, "out-of-bounds blocks are air");
@@ -44,6 +68,23 @@ public final class Zephyr {
                 "raycast selects a block");
         check(world.raycast(1.5, 20.5, 3.5, 0, 1, 0, 5) == null,
                 "raycast misses empty space");
+        Path saveFile;
+        try {
+            saveFile = Files.createTempFile("zephyr-self-test-", ".zph");
+            try {
+                world.save(saveFile, 2.5, 10.0, 4.5, 1.25, -0.3, true, 0.4, 2, true);
+                GameSave saved = GameSave.load(saveFile);
+                check(saved.world.get(3, 20, 3) == Block.STONE, "saved worlds keep placed blocks");
+                check(saved.x == 2.5 && saved.z == 4.5 && saved.creative,
+                        "saved worlds keep player state");
+                check(saved.selected == 2 && saved.timeOfDay == 0.4 && saved.dayCycle,
+                        "saved worlds keep gameplay settings");
+            } finally {
+                Files.deleteIfExists(saveFile);
+            }
+        } catch (IOException e) {
+            throw new AssertionError("World save/load test failed", e);
+        }
         System.out.println("Zephyr self-tests passed.");
     }
 
@@ -58,6 +99,11 @@ public final class Zephyr {
         GameWindow() {
             frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
             frame.setContentPane(panel);
+            frame.addWindowListener(new java.awt.event.WindowAdapter() {
+                @Override public void windowClosing(java.awt.event.WindowEvent e) {
+                    panel.saveWorld();
+                }
+            });
             frame.pack();
             frame.setMinimumSize(new Dimension(720, 480));
             frame.setLocationRelativeTo(null);
@@ -67,30 +113,65 @@ public final class Zephyr {
     }
 
     private static final class GamePanel extends JPanel implements KeyListener {
-        private final World world = new World(56, 24, 56, 42017L);
+        private static final Path SAVE_FILE = Path.of(
+                System.getProperty("user.home"), ".zephyr", "worlds", "meadow.zph");
+        private final World world;
         private final boolean[] keys = new boolean[512];
         private final Block[] hotbar = {
-                Block.GRASS, Block.DIRT, Block.STONE, Block.SAND, Block.WOOD, Block.LEAVES
+                Block.GRASS, Block.DIRT, Block.STONE, Block.SAND, Block.WOOD,
+                Block.LEAVES, Block.COBBLESTONE, Block.BRICK, Block.GLASS, Block.WATER
         };
         private final Timer timer;
-        private double x = world.width / 2.0 + 0.5;
-        private double z = world.depth / 2.0 + 0.5;
-        private double y = world.heightAt((int) x, (int) z) + 1.01;
+        private double x;
+        private double y;
+        private double z;
         private double velocityY;
         private double yaw = 0.6;
         private double pitch = -0.12;
+        private double timeOfDay = 0.25;
         private int selected;
         private int lastMouseX = -1;
         private int lastMouseY = -1;
         private long lastFrameNanos = System.nanoTime();
+        private long lastSaveNanos = System.nanoTime();
+        private boolean creative;
+        private boolean paused;
+        private boolean dayCycle = true;
+        private boolean dirty;
+        private String status = "Welcome to Zephyr";
 
         GamePanel() {
+            GameSave save = null;
+            if (Files.exists(SAVE_FILE)) {
+                try {
+                    save = GameSave.load(SAVE_FILE);
+                    status = "Loaded your saved world";
+                } catch (IOException e) {
+                    status = "Save could not be loaded: " + e.getMessage();
+                }
+            }
+            world = save == null ? new World(56, 24, 56, System.currentTimeMillis()) : save.world;
+            x = save == null ? world.width / 2.0 + 0.5 : save.x;
+            z = save == null ? world.depth / 2.0 + 0.5 : save.z;
+            y = save == null ? world.heightAt((int) x, (int) z) + 1.01 : save.y;
+            if (save != null) {
+                yaw = save.yaw;
+                pitch = save.pitch;
+                creative = save.creative;
+                timeOfDay = save.timeOfDay;
+                selected = save.selected % hotbar.length;
+                dayCycle = save.dayCycle;
+            }
             setPreferredSize(new Dimension(1100, 700));
             setFocusable(true);
             addKeyListener(this);
             MouseAdapter mouse = new MouseAdapter() {
                 @Override public void mousePressed(MouseEvent e) {
                     requestFocusInWindow();
+                    if (paused) {
+                        handleMenuClick(e.getX(), e.getY());
+                        return;
+                    }
                     if (e.getButton() == MouseEvent.BUTTON1) editTarget(false);
                     if (e.getButton() == MouseEvent.BUTTON3) editTarget(true);
                     lastMouseX = e.getX();
@@ -127,7 +208,11 @@ public final class Zephyr {
             long now = System.nanoTime();
             double dt = Math.min((now - lastFrameNanos) / 1_000_000_000.0, 0.05);
             lastFrameNanos = now;
-            move(dt);
+            if (!paused) {
+                move(dt);
+                if (dayCycle) timeOfDay = (timeOfDay + dt / 240.0) % 1.0;
+            }
+            if (dirty && now - lastSaveNanos >= 30_000_000_000L) saveWorld();
             repaint();
         }
 
@@ -138,13 +223,19 @@ public final class Zephyr {
             if (length > 0) {
                 forward /= length;
                 sideways /= length;
-                double speed = keys[KeyEvent.VK_CONTROL] ? 7.0 : 4.5;
+                double speed = creative || keys[KeyEvent.VK_CONTROL] ? 9.0 : 4.5;
                 double dx = (Math.sin(yaw) * forward + Math.cos(yaw) * sideways) * speed * dt;
                 double dz = (Math.cos(yaw) * forward - Math.sin(yaw) * sideways) * speed * dt;
-                if (!collides(x + dx, y, z)) x += dx;
-                if (!collides(x, y, z + dz)) z += dz;
+                if (creative || !collides(x + dx, y, z)) x += dx;
+                if (creative || !collides(x, y, z + dz)) z += dz;
             }
 
+            if (creative) {
+                y += axis(KeyEvent.VK_SPACE, KeyEvent.VK_SHIFT) * 9.0 * dt;
+                y = clamp(y, 1.0, world.height - 2.0);
+                velocityY = 0;
+                return;
+            }
             if (keys[KeyEvent.VK_SPACE] && onGround()) velocityY = 7.0;
             if (keys[KeyEvent.VK_SHIFT]) velocityY = -5.0;
             velocityY -= 18.0 * dt;
@@ -204,18 +295,70 @@ public final class Zephyr {
                 Block block = hotbar[selected];
                 if (!collides(hit.previous.x + 0.5, hit.previous.y, hit.previous.z + 0.5)) {
                     world.set(hit.previous.x, hit.previous.y, hit.previous.z, block);
+                    dirty = true;
                 }
             } else {
                 world.set(hit.x, hit.y, hit.z, Block.AIR);
+                dirty = true;
             }
+        }
+
+        private void saveWorld() {
+            try {
+                world.save(SAVE_FILE, x, y, z, yaw, pitch, creative, timeOfDay, selected, dayCycle);
+                dirty = false;
+                lastSaveNanos = System.nanoTime();
+                status = "World saved";
+            } catch (IOException e) {
+                status = "Save failed: " + e.getMessage();
+            }
+            repaint();
+        }
+
+        private void handleMenuClick(int mouseX, int mouseY) {
+            int button = menuButtonAt(mouseX, mouseY, getWidth(), getHeight());
+            if (button == 0) paused = false;
+            if (button == 1) saveWorld();
+            if (button == 2) {
+                creative = !creative;
+                velocityY = 0;
+                status = creative ? "Creative flight enabled" : "Creative flight disabled";
+            }
+            if (button == 3) dayCycle = !dayCycle;
+            if (button == 4) {
+                saveWorld();
+                frameClose();
+            }
+            repaint();
+        }
+
+        private void frameClose() {
+            SwingUtilities.getWindowAncestor(this).dispose();
+        }
+
+        private static int menuButtonAt(int mouseX, int mouseY, int width, int height) {
+            int buttonWidth = 250;
+            int buttonHeight = 42;
+            int gap = 10;
+            int count = 5;
+            int left = (width - buttonWidth) / 2;
+            int top = (height - (count * buttonHeight + (count - 1) * gap)) / 2 + 5;
+            if (mouseX < left || mouseX >= left + buttonWidth) return -1;
+            for (int i = 0; i < count; i++) {
+                int buttonTop = top + i * (buttonHeight + gap);
+                if (mouseY >= buttonTop && mouseY < buttonTop + buttonHeight) return i;
+            }
+            return -1;
         }
 
         @Override public void paintComponent(Graphics graphics) {
             super.paintComponent(graphics);
             Graphics2D g = (Graphics2D) graphics.create();
             g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            new Renderer(world, x, y + 1.62, z, yaw, pitch, getWidth(), getHeight()).draw(g);
+            new Renderer(world, x, y + 1.62, z, yaw, pitch, timeOfDay,
+                    getWidth(), getHeight()).draw(g);
             drawHud(g);
+            if (paused) drawPauseMenu(g);
             g.dispose();
         }
 
@@ -231,12 +374,13 @@ public final class Zephyr {
 
             g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 14));
             g.setColor(new Color(7, 18, 30, 180));
-            g.fillRoundRect(16, 16, 270, 75, 12, 12);
+            g.fillRoundRect(16, 16, 340, 96, 12, 12);
             g.setColor(Color.WHITE);
             g.drawString("Z E P H Y R", 30, 40);
             g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 12));
-            g.drawString("WASD move  |  SPACE jump  |  drag to look", 30, 61);
-            g.drawString("Click: mine / place  |  wheel: select block", 30, 79);
+            g.drawString("WASD move  |  SPACE jump / fly  |  drag to look", 30, 61);
+            g.drawString("Mine/place: mouse  |  1-9, 0 or wheel: blocks", 30, 79);
+            g.drawString(creative ? "CREATIVE FLIGHT" : status, 30, 99);
 
             int cell = 48;
             int gap = 5;
@@ -254,24 +398,71 @@ public final class Zephyr {
                 g.fillRect(bx + 13, barY + 10, 22, 22);
                 g.setColor(i == selected ? Color.DARK_GRAY : Color.WHITE);
                 g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 11));
-                g.drawString(Integer.toString(i + 1), bx + 4, barY + 14);
+                g.drawString(Integer.toString((i + 1) % 10), bx + 4, barY + 14);
             }
             g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 12));
             g.setColor(new Color(255, 255, 255, 210));
             g.drawString(hotbar[selected].label, startX, barY - 8);
         }
 
+        private void drawPauseMenu(Graphics2D g) {
+            g.setColor(new Color(5, 12, 22, 175));
+            g.fillRect(0, 0, getWidth(), getHeight());
+            int buttonWidth = 250;
+            int buttonHeight = 42;
+            int gap = 10;
+            int count = 5;
+            int left = (getWidth() - buttonWidth) / 2;
+            int top = (getHeight() - (count * buttonHeight + (count - 1) * gap)) / 2 + 5;
+            g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 28));
+            g.setColor(Color.WHITE);
+            String title = "PAUSED";
+            g.drawString(title, (getWidth() - g.getFontMetrics().stringWidth(title)) / 2, top - 22);
+            String[] labels = {
+                    "RESUME",
+                    "SAVE WORLD",
+                    "CREATIVE FLIGHT: " + (creative ? "ON" : "OFF"),
+                    "DAY / NIGHT CYCLE: " + (dayCycle ? "ON" : "OFF"),
+                    "SAVE AND QUIT"
+            };
+            for (int i = 0; i < labels.length; i++) {
+                int buttonTop = top + i * (buttonHeight + gap);
+                g.setColor(new Color(30, 52, 73, 235));
+                g.fillRoundRect(left, buttonTop, buttonWidth, buttonHeight, 10, 10);
+                g.setColor(new Color(155, 194, 224));
+                g.drawRoundRect(left, buttonTop, buttonWidth, buttonHeight, 10, 10);
+                g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 14));
+                FontMetrics metrics = g.getFontMetrics();
+                g.setColor(Color.WHITE);
+                g.drawString(labels[i], left + (buttonWidth - metrics.stringWidth(labels[i])) / 2,
+                        buttonTop + (buttonHeight + metrics.getAscent()) / 2 - 3);
+            }
+            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 12));
+            g.setColor(new Color(230, 238, 245));
+            String hint = "Press ESC to resume  |  F5 to save  |  G toggles flight";
+            g.drawString(hint, (getWidth() - g.getFontMetrics().stringWidth(hint)) / 2,
+                    top + count * (buttonHeight + gap) + 2);
+        }
+
         @Override public void keyPressed(KeyEvent e) {
             int code = e.getKeyCode();
-            if (code < keys.length) keys[code] = true;
-            if (code >= KeyEvent.VK_1 && code <= KeyEvent.VK_6) selected = code - KeyEvent.VK_1;
             if (code == KeyEvent.VK_ESCAPE) {
-                keys[KeyEvent.VK_W] = false;
-                keys[KeyEvent.VK_A] = false;
-                keys[KeyEvent.VK_S] = false;
-                keys[KeyEvent.VK_D] = false;
-                lastMouseX = -1;
-                lastMouseY = -1;
+                paused = !paused;
+                java.util.Arrays.fill(keys, false);
+                return;
+            }
+            if (code == KeyEvent.VK_F5) {
+                saveWorld();
+                return;
+            }
+            if (paused) return;
+            if (code < keys.length) keys[code] = true;
+            if (code >= KeyEvent.VK_1 && code <= KeyEvent.VK_9) selected = code - KeyEvent.VK_1;
+            if (code == KeyEvent.VK_0) selected = 9;
+            if (code == KeyEvent.VK_G) {
+                creative = !creative;
+                velocityY = 0;
+                status = creative ? "Creative flight enabled" : "Creative flight disabled";
             }
         }
 
@@ -302,26 +493,31 @@ public final class Zephyr {
         private final double cameraZ;
         private final double yaw;
         private final double pitch;
+        private final double timeOfDay;
         private final int width;
         private final int height;
         private final double focal;
 
         Renderer(World world, double cameraX, double cameraY, double cameraZ,
-                 double yaw, double pitch, int width, int height) {
+                 double yaw, double pitch, double timeOfDay, int width, int height) {
             this.world = world;
             this.cameraX = cameraX;
             this.cameraY = cameraY;
             this.cameraZ = cameraZ;
             this.yaw = yaw;
             this.pitch = pitch;
+            this.timeOfDay = timeOfDay;
             this.width = width;
             this.height = height;
             this.focal = Math.min(width, height) * 0.92;
         }
 
         void draw(Graphics2D g) {
-            g.setPaint(new GradientPaint(0, 0, new Color(82, 155, 217),
-                    0, height, new Color(197, 224, 231)));
+            double daylight = Math.max(0.0, Math.sin(timeOfDay * Math.PI * 2.0));
+            double skyLight = 0.18 + daylight * 0.82;
+            Color sky = blend(new Color(10, 19, 47), new Color(82, 155, 217), skyLight);
+            Color horizon = blend(new Color(36, 44, 71), new Color(197, 224, 231), skyLight);
+            g.setPaint(new GradientPaint(0, 0, sky, 0, height, horizon));
             g.fillRect(0, 0, width, height);
             List<Face> faces = new ArrayList<>();
             int minX = Math.max(0, (int) cameraX - 25);
@@ -332,13 +528,15 @@ public final class Zephyr {
                 for (int bz = minZ; bz <= maxZ; bz++) {
                     for (int by = 0; by < world.height; by++) {
                         Block block = world.get(bx, by, bz);
-                        if (!block.solid) continue;
+                        if (!block.solid && block != Block.WATER) continue;
                         double dx = bx + 0.5 - cameraX;
                         double dz = bz + 0.5 - cameraZ;
                         if (dx * dx + dz * dz > 625) continue;
                         for (int side = 0; side < FACES.length; side++) {
                             int[] normal = NORMALS[side];
-                            if (world.get(bx + normal[0], by + normal[1], bz + normal[2]).solid) continue;
+                            Block neighbor = world.get(
+                                    bx + normal[0], by + normal[1], bz + normal[2]);
+                            if (neighbor.solid || neighbor == block) continue;
                             double cx = bx + 0.5;
                             double cy = by + 0.5;
                             double cz = bz + 0.5;
@@ -358,7 +556,8 @@ public final class Zephyr {
                                 depthSum += projected[1].x;
                             }
                             if (visible) {
-                                double light = side == 2 ? 1.0 : side == 3 ? 0.52 : 0.78;
+                                double ambient = 0.30 + daylight * 0.70;
+                                double light = (side == 2 ? 1.0 : side == 3 ? 0.52 : 0.78) * ambient;
                                 faces.add(new Face(points, depthSum / 4.0, shade(block.color, light)));
                             }
                         }
@@ -397,7 +596,14 @@ public final class Zephyr {
 
         private static Color shade(Color color, double light) {
             return new Color((int) (color.getRed() * light), (int) (color.getGreen() * light),
-                    (int) (color.getBlue() * light));
+                    (int) (color.getBlue() * light), color.getAlpha());
+        }
+
+        private static Color blend(Color from, Color to, double amount) {
+            double t = clamp(amount, 0, 1);
+            return new Color((int) (from.getRed() + (to.getRed() - from.getRed()) * t),
+                    (int) (from.getGreen() + (to.getGreen() - from.getGreen()) * t),
+                    (int) (from.getBlue() + (to.getBlue() - from.getBlue()) * t));
         }
 
         private static final class Face {
@@ -420,7 +626,12 @@ public final class Zephyr {
         STONE(true, new Color(126, 132, 135), "Stone"),
         SAND(true, new Color(214, 196, 133), "Sand"),
         WOOD(true, new Color(132, 95, 57), "Wood"),
-        LEAVES(true, new Color(71, 132, 72), "Leaves");
+        LEAVES(true, new Color(71, 132, 72), "Leaves"),
+        COBBLESTONE(true, new Color(103, 108, 110), "Cobblestone"),
+        BRICK(true, new Color(164, 83, 64), "Brick"),
+        GLASS(true, new Color(176, 215, 225, 175), "Glass"),
+        WATER(false, new Color(43, 119, 205, 165), "Water"),
+        SNOW(true, new Color(231, 238, 241), "Snow");
 
         final boolean solid;
         final Color color;
@@ -434,18 +645,27 @@ public final class Zephyr {
     }
 
     private static final class World {
+        private static final int SAVE_MAGIC = 0x5A455048;
+        private static final int SAVE_VERSION = 1;
         final int width;
         final int height;
         final int depth;
+        final long seed;
         private final Block[][][] blocks;
         private final int[][] heights;
 
         World(int width, int height, int depth, long seed) {
+            this(width, height, depth, seed, true);
+        }
+
+        private World(int width, int height, int depth, long seed, boolean generate) {
             this.width = width;
             this.height = height;
             this.depth = depth;
+            this.seed = seed;
             blocks = new Block[width][height][depth];
             heights = new int[width][depth];
+            if (!generate) return;
             for (int bx = 0; bx < width; bx++) {
                 for (int bz = 0; bz < depth; bz++) {
                     int surface = 4 + (int) Math.round(
@@ -455,9 +675,16 @@ public final class Zephyr {
                     surface = Math.max(2, Math.min(height - 6, surface));
                     heights[bx][bz] = surface;
                     for (int by = 0; by <= surface; by++) {
-                        Block material = by == surface ? Block.GRASS
+                        Block top = surface <= 3 ? Block.SAND
+                                : surface >= 7 ? Block.SNOW : Block.GRASS;
+                        Block material = by == surface ? top
                                 : by >= surface - 3 ? Block.DIRT : Block.STONE;
                         blocks[bx][by][bz] = material;
+                    }
+                    if (surface < 4) {
+                        for (int by = surface + 1; by <= 4 && by < height; by++) {
+                            blocks[bx][by][bz] = Block.WATER;
+                        }
                     }
                 }
             }
@@ -468,6 +695,7 @@ public final class Zephyr {
             for (int bx = 4; bx < width - 4; bx += 9) {
                 for (int bz = 4; bz < depth - 4; bz += 10) {
                     if (Math.floorMod(bx * 31 + bz * 17 + (int) seed, 4) != 0) continue;
+                    if (heights[bx][bz] <= 3 || heights[bx][bz] >= 7) continue;
                     int base = heights[bx][bz] + 1;
                     for (int dy = 0; dy < 3; dy++) set(bx, base + dy, bz, Block.WOOD);
                     for (int dx = -2; dx <= 2; dx++) {
@@ -502,6 +730,100 @@ public final class Zephyr {
             blocks[bx][by][bz] = block;
         }
 
+        void save(Path file, double x, double y, double z, double yaw, double pitch,
+                  boolean creative, double timeOfDay, int selected, boolean dayCycle)
+                throws IOException {
+            Path parent = file.toAbsolutePath().getParent();
+            Files.createDirectories(parent);
+            Path temporary = Files.createTempFile(parent, "zephyr-", ".tmp");
+            try {
+                try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(
+                        new GZIPOutputStream(Files.newOutputStream(temporary))))) {
+                    out.writeInt(SAVE_MAGIC);
+                    out.writeInt(SAVE_VERSION);
+                    out.writeInt(width);
+                    out.writeInt(height);
+                    out.writeInt(depth);
+                    out.writeLong(seed);
+                    out.writeDouble(x);
+                    out.writeDouble(y);
+                    out.writeDouble(z);
+                    out.writeDouble(yaw);
+                    out.writeDouble(pitch);
+                    out.writeBoolean(creative);
+                    out.writeDouble(timeOfDay);
+                    out.writeInt(selected);
+                    out.writeBoolean(dayCycle);
+                    for (int bx = 0; bx < width; bx++) {
+                        for (int by = 0; by < height; by++) {
+                            for (int bz = 0; bz < depth; bz++) {
+                                out.writeByte(get(bx, by, bz).ordinal());
+                            }
+                        }
+                    }
+                }
+                try {
+                    Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException e) {
+                    Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(temporary);
+            }
+        }
+
+        private static GameSave load(Path file) throws IOException {
+            try (DataInputStream in = new DataInputStream(new BufferedInputStream(
+                    new GZIPInputStream(Files.newInputStream(file))))) {
+                if (in.readInt() != SAVE_MAGIC) throw new IOException("Not a Zephyr world save");
+                if (in.readInt() != SAVE_VERSION) throw new IOException("Unsupported world save version");
+                int width = in.readInt();
+                int height = in.readInt();
+                int depth = in.readInt();
+                long volume = (long) width * height * depth;
+                if (width < 1 || width > 128 || height < 1 || height > 64
+                        || depth < 1 || depth > 128 || volume > 1_000_000) {
+                    throw new IOException("Invalid world dimensions in save");
+                }
+                long seed = in.readLong();
+                double x = in.readDouble();
+                double y = in.readDouble();
+                double z = in.readDouble();
+                double yaw = in.readDouble();
+                double pitch = in.readDouble();
+                boolean creative = in.readBoolean();
+                double timeOfDay = in.readDouble();
+                int selected = in.readInt();
+                boolean dayCycle = in.readBoolean();
+                if (!Double.isFinite(x) || x < 0 || x >= width || !Double.isFinite(z)
+                        || z < 0 || z >= depth || !Double.isFinite(y) || y < 0 || y > height - 1.8
+                        || !Double.isFinite(yaw) || !Double.isFinite(pitch)
+                        || !Double.isFinite(timeOfDay) || timeOfDay < 0 || timeOfDay >= 1
+                        || selected < 0 || selected >= 10) {
+                    throw new IOException("Invalid player settings in save");
+                }
+                World world = new World(width, height, depth, seed, false);
+                Block[] blockTypes = Block.values();
+                for (int bx = 0; bx < width; bx++) {
+                    for (int by = 0; by < height; by++) {
+                        for (int bz = 0; bz < depth; bz++) {
+                            int id = in.readUnsignedByte();
+                            if (id >= blockTypes.length) throw new IOException("Unknown block in save");
+                            Block block = blockTypes[id];
+                            world.blocks[bx][by][bz] = block;
+                            if (block.solid && by > world.heights[bx][bz]) {
+                                world.heights[bx][bz] = by;
+                            }
+                        }
+                    }
+                }
+                if (in.read() != -1) throw new IOException("Unexpected data after world save");
+                return new GameSave(world, x, y, z, yaw, pitch, creative, timeOfDay,
+                        selected, dayCycle);
+            }
+        }
+
         Hit raycast(double ox, double oy, double oz, double dx, double dy, double dz, double maxDistance) {
             double length = Math.sqrt(dx * dx + dy * dy + dz * dz);
             if (length == 0) return null;
@@ -527,6 +849,37 @@ public final class Zephyr {
                 previousZ = bz;
             }
             return null;
+        }
+    }
+
+    private static final class GameSave {
+        final World world;
+        final double x;
+        final double y;
+        final double z;
+        final double yaw;
+        final double pitch;
+        final boolean creative;
+        final double timeOfDay;
+        final int selected;
+        final boolean dayCycle;
+
+        GameSave(World world, double x, double y, double z, double yaw, double pitch,
+                 boolean creative, double timeOfDay, int selected, boolean dayCycle) {
+            this.world = world;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.yaw = yaw;
+            this.pitch = pitch;
+            this.creative = creative;
+            this.timeOfDay = timeOfDay;
+            this.selected = selected;
+            this.dayCycle = dayCycle;
+        }
+
+        static GameSave load(Path file) throws IOException {
+            return World.load(file);
         }
     }
 

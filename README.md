@@ -26,11 +26,15 @@ java -cp out zephyr.Zephyr --self-test
 
 - **W A S D** — move
 - **Space** — jump
-- **Shift** — descend while in the air
+- **Shift** — descend while flying
 - **Mouse drag** — look around
 - **Left click** — remove the targeted block
 - **Right click** — place the selected block
-- **1–6** or **mouse wheel** — select a block
-- **Escape** — clear movement keys
+- **1–9, 0** or **mouse wheel** — select a block
+- **G** — toggle creative flight
+- **F5** — save your world
+- **Escape** — pause and open the game menu
 
-The world is generated locally when the game starts. It has no network connection or account requirement.
+The world is generated locally and saved periodically after edits and when you quit. Use the pause menu to save, toggle creative flight or the day/night cycle, or save and quit. Press **F5** to save at any time. World saves are stored in `.zephyr/worlds/meadow.zph` in your home folder.
+
+Worlds have rolling grasslands, sandy shores, lakes, snowy hills, and trees. There is no network connection or account requirement.
