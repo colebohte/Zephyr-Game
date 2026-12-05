@@ -174,6 +174,8 @@ public final class Zephyr {
         check(ClassicClient.packetSize(0x2B) == 4, "two-way ping packets carry a 16-bit identifier");
         check(ClassicClient.packetSize(0x27) == 6, "TextColors packets carry RGBA and a format code");
         check(ClassicClient.packetSize(0x22) == 15, "PlayerClick packets carry target and block-face data");
+        check(ClassicClient.packetSize(0x36) == 11,
+                "ExtEntityTeleport packets have their base CPE framing size");
         byte[] classicChat = ClassicClient.buildChatPackets("hello", false)[0];
         check((classicChat[1] & 0xFF) == 0xFF,
                 "Classic chat identifies the client as entity 255");
@@ -241,6 +243,7 @@ public final class Zephyr {
         CompletableFuture<boolean[]> blockPermissions = new CompletableFuture<>();
         CompletableFuture<EntitySpawnState> extendedSpawn = new CompletableFuture<>();
         CompletableFuture<EntityMoveState> extendedMove = new CompletableFuture<>();
+        CompletableFuture<EntityMoveState> extendedTeleport = new CompletableFuture<>();
         AtomicReference<Throwable> serverFailure = new AtomicReference<>();
         try (ServerSocket server = new ServerSocket(0)) {
             Thread mockServer = new Thread(() -> {
@@ -258,26 +261,27 @@ public final class Zephyr {
                     writeTestString(identification, 2, "Test server");
                     writeTestString(identification, 66, "Loopback test");
                     out.write(identification);
-                    out.write(ClassicClient.buildCpeExtInfo("Test server", 5));
+                    out.write(ClassicClient.buildCpeExtInfo("Test server", 6));
                     out.write(ClassicClient.buildCpeExtEntry("ExtPlayerList", 2));
                     out.write(ClassicClient.buildCpeExtEntry("TwoWayPing", 1));
                     out.write(ClassicClient.buildCpeExtEntry("LongerMessages", 1));
                     out.write(ClassicClient.buildCpeExtEntry("PlayerClick", 1));
                     out.write(ClassicClient.buildCpeExtEntry("ExtEntityPositions", 1));
+                    out.write(ClassicClient.buildCpeExtEntry("ExtEntityTeleport", 1));
                     out.flush();
 
                     byte[] extensionInfo = ClassicClient.readPacket(in);
                     if ((extensionInfo[0] & 0xFF) != 0x10
-                            || extensionInfo[65] != 0 || extensionInfo[66] != 13) {
+                            || extensionInfo[65] != 0 || extensionInfo[66] != 14) {
                         throw new IOException("Client advertised an incorrect CPE extension count");
                     }
                     String[] expectedExtensions = {
                         "ExtPlayerList", "EnvWeatherType", "HackControl", "BlockPermissions",
                         "EnvColors", "SelectionCuboid", "HeldBlock", "SetHotbar",
                         "TwoWayPing", "LongerMessages", "TextColors", "PlayerClick",
-                        "ExtEntityPositions"
+                        "ExtEntityPositions", "ExtEntityTeleport"
                     };
-                    int[] expectedVersions = {2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+                    int[] expectedVersions = {2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
                     for (int i = 0; i < expectedExtensions.length; i++) {
                         byte[] extensionEntry = ClassicClient.readPacket(in);
                         int version = (extensionEntry[65] & 0xFF) << 24
@@ -318,6 +322,16 @@ public final class Zephyr {
                     extendedMovePacket[14] = 96;
                     extendedMovePacket[15] = 48;
                     out.write(extendedMovePacket);
+                    byte[] extendedTeleportPacket = new byte[17];
+                    extendedTeleportPacket[0] = 0x36;
+                    extendedTeleportPacket[1] = 7;
+                    extendedTeleportPacket[2] = 0x15;
+                    writeTestI32(extendedTeleportPacket, 3, 160_000);
+                    writeTestI32(extendedTeleportPacket, 7, 180_000);
+                    writeTestI32(extendedTeleportPacket, 11, 200_000);
+                    extendedTeleportPacket[15] = (byte) 128;
+                    extendedTeleportPacket[16] = 64;
+                    out.write(extendedTeleportPacket);
 
                     out.write(new byte[]{0x1F, 2});
                     out.write(new byte[]{0x20, 1, 1, 1, 0, 1, 0, 64});
@@ -468,6 +482,9 @@ public final class Zephyr {
                             if (hasPosition && !relative) {
                                 extendedMove.complete(
                                         new EntityMoveState(id, x, y, z, yaw, pitch, false));
+                            } else if (hasPosition && relative) {
+                                extendedTeleport.complete(
+                                        new EntityMoveState(id, x, y, z, yaw, pitch, true));
                             }
                         }
                         @Override public void onEntityRemoved(int id) { }
@@ -490,6 +507,11 @@ public final class Zephyr {
                 check(move.id == 7 && move.x == 100_000 && move.y == 120_000
                                 && move.z == 140_000 && move.yaw == 96 && move.pitch == 48,
                         "ExtEntityPositions decodes 32-bit entity teleport coordinates");
+                EntityMoveState teleport = extendedTeleport.get(5, TimeUnit.SECONDS);
+                check(teleport.id == 7 && teleport.relative
+                                && teleport.x == 160_000 && teleport.y == 180_000
+                                && teleport.z == 200_000 && teleport.yaw == 128 && teleport.pitch == 64,
+                        "ExtEntityTeleport decodes relative movement flags and extended coordinates");
                 client.sendChat("x".repeat(70));
                 client.sendPlayerClick(1, true, Math.PI / 2, Math.PI / 4,
                         255, 1, 2, 3, 4);

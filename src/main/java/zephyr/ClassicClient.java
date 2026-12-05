@@ -36,7 +36,8 @@ final class ClassicClient implements AutoCloseable {
         new CpeExtension("LongerMessages", 1),
         new CpeExtension("TextColors", 1),
         new CpeExtension("PlayerClick", 1),
-        new CpeExtension("ExtEntityPositions", 1)
+        new CpeExtension("ExtEntityPositions", 1),
+        new CpeExtension("ExtEntityTeleport", 1)
     };
 
     static {
@@ -101,6 +102,7 @@ final class ClassicClient implements AutoCloseable {
     private boolean serverSupportsLongerMessages;
     private boolean serverSupportsPlayerClick;
     private boolean serverSupportsExtEntityPositions;
+    private boolean serverSupportsExtEntityTeleport;
     private ByteArrayOutputStream compressedMap;
 
     private ClassicClient(String host, int port, String username, String mppass, Listener listener) {
@@ -263,7 +265,8 @@ final class ClassicClient implements AutoCloseable {
         int opcode = input.read();
         if (opcode < 0) throw new EOFException("Server closed the connection");
         int size = packetSize(opcode);
-        if (extendedEntityPositions && (opcode == 0x07 || opcode == 0x08)) size += 6;
+        if (extendedEntityPositions
+                && (opcode == 0x07 || opcode == 0x08 || opcode == 0x36)) size += 6;
         byte[] packet = new byte[size];
         packet[0] = (byte) opcode;
         input.readFully(packet, 1, size - 1);
@@ -327,6 +330,18 @@ final class ClassicClient implements AutoCloseable {
                         packet[extended ? 14 : 8] & 0xFF,
                         packet[extended ? 15 : 9] & 0xFF, false, true, true);
             }
+            case 0x36 -> {
+                if (!serverSupportsExtEntityTeleport) break;
+                boolean extended = serverSupportsExtEntityPositions;
+                int flags = packet[2] & 0xFF;
+                int yawOffset = extended ? 15 : 9;
+                listener.onEntityMoved(packet[1] & 0xFF,
+                        extended ? u32(packet, 3) : u16(packet, 3),
+                        extended ? u32(packet, 7) : u16(packet, 5),
+                        extended ? u32(packet, 11) : u16(packet, 7),
+                        packet[yawOffset] & 0xFF, packet[yawOffset + 1] & 0xFF,
+                        (flags & 0x06) >= 0x04, (flags & 0x01) != 0, (flags & 0x10) != 0);
+            }
             case 0x09 -> listener.onEntityMoved(packet[1] & 0xFF,
                     packet[2], packet[3], packet[4], packet[5] & 0xFF, packet[6] & 0xFF,
                     true, true, true);
@@ -355,6 +370,9 @@ final class ClassicClient implements AutoCloseable {
                 }
                 if (extensionName.equalsIgnoreCase("ExtEntityPositions") && u32(packet, 65) >= 1) {
                     serverSupportsExtEntityPositions = true;
+                }
+                if (extensionName.equalsIgnoreCase("ExtEntityTeleport") && u32(packet, 65) >= 1) {
+                    serverSupportsExtEntityTeleport = true;
                 }
                 serverExtensionsRemaining--;
                 sendClientExtensionsIfReady();
