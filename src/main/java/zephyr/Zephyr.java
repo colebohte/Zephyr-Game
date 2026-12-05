@@ -109,6 +109,8 @@ public final class Zephyr {
     private record SelectionState(
             int id, String label, int x1, int y1, int z1, int x2, int y2, int z2,
             int red, int green, int blue, int alpha) { }
+    private record HotbarUpdate(int slot, int blockId) { }
+    private record HeldBlockState(int blockId, boolean canChange) { }
     private record PlayerListEntry(int id, String name, String listName, String groupName, int groupRank) {
         String displayName() {
             return listName.isBlank() ? name : listName;
@@ -162,6 +164,8 @@ public final class Zephyr {
         check(ClassicClient.packetSize(0x1C) == 4, "BlockPermissions packets include both action flags");
         check(ClassicClient.packetSize(0x1A) == 86 && ClassicClient.packetSize(0x1B) == 2,
                 "selection cuboid create and remove packets have fixed sizes");
+        check(ClassicClient.packetSize(0x14) == 3 && ClassicClient.packetSize(0x2D) == 3,
+                "held-block and hotbar packets have fixed sizes");
         check(ClassicClient.packetSize(0x1A) == 86 && ClassicClient.packetSize(0x1B) == 2,
                 "selection cuboid create and remove packets have fixed sizes");
         testClassicServerConnection();
@@ -217,6 +221,8 @@ public final class Zephyr {
         CompletableFuture<EnvironmentColorState> resetEnvironmentColor = new CompletableFuture<>();
         CompletableFuture<SelectionState> selection = new CompletableFuture<>();
         CompletableFuture<Integer> removedSelection = new CompletableFuture<>();
+        CompletableFuture<HotbarUpdate> hotbarUpdate = new CompletableFuture<>();
+        CompletableFuture<HeldBlockState> heldBlock = new CompletableFuture<>();
         CompletableFuture<HackControl> hackControl = new CompletableFuture<>();
         CompletableFuture<boolean[]> blockPermissions = new CompletableFuture<>();
         AtomicReference<Throwable> serverFailure = new AtomicReference<>();
@@ -242,14 +248,14 @@ public final class Zephyr {
 
                     byte[] extensionInfo = ClassicClient.readPacket(in);
                     if ((extensionInfo[0] & 0xFF) != 0x10
-                            || extensionInfo[65] != 0 || extensionInfo[66] != 6) {
+                            || extensionInfo[65] != 0 || extensionInfo[66] != 8) {
                         throw new IOException("Client advertised an incorrect CPE extension count");
                     }
                     String[] expectedExtensions = {
                         "ExtPlayerList", "EnvWeatherType", "HackControl", "BlockPermissions",
-                        "EnvColors", "SelectionCuboid"
+                        "EnvColors", "SelectionCuboid", "HeldBlock", "SetHotbar"
                     };
-                    int[] expectedVersions = {2, 1, 1, 1, 1, 1};
+                    int[] expectedVersions = {2, 1, 1, 1, 1, 1, 1, 1};
                     for (int i = 0; i < expectedExtensions.length; i++) {
                         byte[] extensionEntry = ClassicClient.readPacket(in);
                         int version = (extensionEntry[65] & 0xFF) << 24
@@ -268,6 +274,8 @@ public final class Zephyr {
                     out.write(new byte[]{0x1C, 1, 0, 1});
                     out.write(new byte[]{0x19, 0, 0, (byte) 128, 0, (byte) 200, 0, (byte) 255});
                     out.write(new byte[]{0x19, 0, 1, 0, 0, 0, 0, 0});
+                    out.write(new byte[]{0x2D, 20, 0});
+                    out.write(new byte[]{0x14, 20, 0});
                     byte[] selectionPacket = new byte[86];
                     selectionPacket[0] = 0x1A;
                     selectionPacket[1] = 5;
@@ -360,6 +368,12 @@ public final class Zephyr {
                         @Override public void onSelectionRemoved(int id) {
                             removedSelection.complete(id);
                         }
+                        @Override public void onHeldBlock(int blockId, boolean canChange) {
+                            heldBlock.complete(new HeldBlockState(blockId, canChange));
+                        }
+                        @Override public void onHotbarSlot(int slot, int blockId) {
+                            hotbarUpdate.complete(new HotbarUpdate(slot, blockId));
+                        }
                         @Override public void onHackControl(
                                 boolean canFly, boolean canNoclip, boolean canSpeed,
                                 boolean canRespawn, boolean canUseThirdPerson, int jumpHeight) {
@@ -408,6 +422,12 @@ public final class Zephyr {
                         "SelectionCuboid decodes signed bounds and RGBA");
                 check(removedSelection.get(5, TimeUnit.SECONDS) == 5,
                         "SelectionCuboid removal decodes its selection ID");
+                HotbarUpdate hotbar = hotbarUpdate.get(5, TimeUnit.SECONDS);
+                check(hotbar.slot == 0 && hotbar.blockId == 20,
+                        "SetHotbar decodes the server-assigned slot and block");
+                HeldBlockState held = heldBlock.get(5, TimeUnit.SECONDS);
+                check(held.blockId == 20 && !held.canChange,
+                        "HeldBlock applies the server-held block lock");
                 HackControl control = hackControl.get(5, TimeUnit.SECONDS);
                 check(control.canFly && control.canNoclip && control.canSpeed
                                 && control.jumpHeight == 64,
@@ -483,6 +503,7 @@ public final class Zephyr {
                 Block.LEAVES, Block.COBBLESTONE, Block.BRICK, Block.GLASS, Block.WATER,
                 Block.COAL_ORE, Block.IRON_ORE, Block.CRYSTAL_ORE
         };
+        private final int[] hotbarBlockIds = new int[hotbar.length];
         private final Timer timer;
         private double x;
         private double y;
@@ -510,6 +531,7 @@ public final class Zephyr {
         private boolean serverCanFly;
         private boolean serverCanNoclip;
         private boolean serverCanSpeed;
+        private boolean canChangeSelected = true;
         private boolean dayCycle = true;
         private boolean dirty;
         private String status = "Welcome to Zephyr";
@@ -541,6 +563,7 @@ public final class Zephyr {
             setFocusTraversalKeysEnabled(false);
             java.util.Arrays.fill(canPlaceBlock, true);
             java.util.Arrays.fill(canDeleteBlock, true);
+            for (int i = 0; i < hotbar.length; i++) hotbarBlockIds[i] = hotbar[i].classicId();
             addKeyListener(this);
             MouseAdapter mouse = new MouseAdapter() {
                 @Override public void mousePressed(MouseEvent e) {
@@ -570,7 +593,7 @@ public final class Zephyr {
                 }
 
                 @Override public void mouseWheelMoved(MouseWheelEvent e) {
-                    selected = Math.floorMod(selected + e.getWheelRotation(), hotbar.length);
+                    selectHotbarSlot(Math.floorMod(selected + e.getWheelRotation(), hotbar.length));
                     repaint();
                 }
             };
@@ -691,6 +714,34 @@ public final class Zephyr {
 
                             @Override public void onSelectionRemoved(int id) {
                                 onUi(() -> selections.remove(id));
+                            }
+
+                            @Override public void onHeldBlock(int blockId, boolean canChange) {
+                                onUi(() -> {
+                                    int slot = -1;
+                                    for (int i = 0; i < hotbarBlockIds.length; i++) {
+                                        if (hotbarBlockIds[i] == blockId) {
+                                            slot = i;
+                                            break;
+                                        }
+                                    }
+                                    if (slot < 0) {
+                                        hotbarBlockIds[selected] = blockId;
+                                        hotbar[selected] = Block.fromClassicId(blockId);
+                                    } else {
+                                        selected = slot;
+                                    }
+                                    canChangeSelected = canChange;
+                                });
+                            }
+
+                            @Override public void onHotbarSlot(int slot, int blockId) {
+                                onUi(() -> {
+                                    if (slot < 9) {
+                                        hotbarBlockIds[slot] = blockId;
+                                        hotbar[slot] = Block.fromClassicId(blockId);
+                                    }
+                                });
                             }
 
                             @Override public void onHackControl(
@@ -853,7 +904,7 @@ public final class Zephyr {
             Hit hit = world.raycast(x, eyeY, z, Math.sin(yaw) * Math.cos(pitch),
                     Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch), 7.0);
             if (hit == null) return;
-            int permissionBlock = place ? hotbar[selected].classicId()
+            int permissionBlock = place ? hotbarBlockIds[selected]
                     : world.get(hit.x, hit.y, hit.z).classicId();
             boolean permitted = place ? canPlaceBlock[permissionBlock] : canDeleteBlock[permissionBlock];
             if (!permitted) {
@@ -875,7 +926,7 @@ public final class Zephyr {
         private void updateBlock(int bx, int by, int bz, Block block, boolean place) {
             if (client != null) {
                 try {
-                    client.sendBlockChange(bx, by, bz, place, block.classicId());
+                    client.sendBlockChange(bx, by, bz, place, hotbarBlockIds[selected]);
                 } catch (IOException e) {
                     status = "Block update failed: " + e.getMessage();
                 }
@@ -883,6 +934,15 @@ public final class Zephyr {
                 world.set(bx, by, bz, place ? block : Block.AIR);
                 dirty = true;
             }
+        }
+
+        private void selectHotbarSlot(int slot) {
+            if (slot == selected) return;
+            if (!canChangeSelected) {
+                status = "The server locked the held block";
+                return;
+            }
+            selected = slot;
         }
 
         private void saveWorld() {
@@ -1100,11 +1160,11 @@ public final class Zephyr {
             }
             if (paused) return;
             if (code < keys.length) keys[code] = true;
-            if (code >= KeyEvent.VK_1 && code <= KeyEvent.VK_9) selected = code - KeyEvent.VK_1;
-            if (code == KeyEvent.VK_0) selected = 9;
-            if (code == KeyEvent.VK_MINUS) selected = 10;
-            if (code == KeyEvent.VK_EQUALS) selected = 11;
-            if (code == KeyEvent.VK_OPEN_BRACKET) selected = 12;
+            if (code >= KeyEvent.VK_1 && code <= KeyEvent.VK_9) selectHotbarSlot(code - KeyEvent.VK_1);
+            if (code == KeyEvent.VK_0) selectHotbarSlot(9);
+            if (code == KeyEvent.VK_MINUS) selectHotbarSlot(10);
+            if (code == KeyEvent.VK_EQUALS) selectHotbarSlot(11);
+            if (code == KeyEvent.VK_OPEN_BRACKET) selectHotbarSlot(12);
             if (code == KeyEvent.VK_G) {
                 if (client != null && serverHackControlReceived && !serverCanFly) {
                     status = "The server has disabled flying";

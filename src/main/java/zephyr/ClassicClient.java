@@ -27,7 +27,9 @@ final class ClassicClient implements AutoCloseable {
         new CpeExtension("HackControl", 1),
         new CpeExtension("BlockPermissions", 1),
         new CpeExtension("EnvColors", 1),
-        new CpeExtension("SelectionCuboid", 1)
+        new CpeExtension("SelectionCuboid", 1),
+        new CpeExtension("HeldBlock", 1),
+        new CpeExtension("SetHotbar", 1)
     };
 
     static {
@@ -61,6 +63,8 @@ final class ClassicClient implements AutoCloseable {
         void onEnvironmentColor(int variable, int red, int green, int blue, boolean reset);
         void onSelectionAdded(Selection selection);
         void onSelectionRemoved(int id);
+        void onHeldBlock(int blockId, boolean canChange);
+        void onHotbarSlot(int slot, int blockId);
         void onHackControl(boolean canFly, boolean canNoclip, boolean canSpeed,
                            boolean canRespawn, boolean canUseThirdPerson, int jumpHeight);
         void onBlockPermissions(int blockId, boolean canPlace, boolean canDelete);
@@ -298,6 +302,7 @@ final class ClassicClient implements AutoCloseable {
                 serverExtensionsRemaining--;
                 sendClientExtensionsIfReady();
             }
+            case 0x14 -> listener.onHeldBlock(packet[1] & 0xFF, packet[2] != 0);
             case 0x16 -> listener.onPlayerListEntry(u16(packet, 1),
                     readString(packet, 3, 64), readString(packet, 67, 64),
                     readString(packet, 131, 64), packet[195] & 0xFF);
@@ -322,6 +327,7 @@ final class ClassicClient implements AutoCloseable {
             }
             case 0x20 -> listener.onHackControl(packet[1] != 0, packet[2] != 0,
                     packet[3] != 0, packet[4] != 0, packet[5] != 0, u16(packet, 6));
+            case 0x2D -> listener.onHotbarSlot(packet[2] & 0xFF, packet[1] & 0xFF);
             case 0x1C -> listener.onBlockPermissions(
                     packet[1] & 0xFF, packet[2] != 0, packet[3] != 0);
             default -> { }
