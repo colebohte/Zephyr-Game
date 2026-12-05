@@ -167,6 +167,11 @@ public final class Zephyr {
         check(ClassicClient.packetSize(0x14) == 3 && ClassicClient.packetSize(0x2D) == 3,
                 "held-block and hotbar packets have fixed sizes");
         check(ClassicClient.packetSize(0x2B) == 4, "two-way ping packets carry a 16-bit identifier");
+        byte[] classicChat = ClassicClient.buildChatPackets("hello", false)[0];
+        check((classicChat[1] & 0xFF) == 0xFF,
+                "Classic chat identifies the client as entity 255");
+        check(ClassicClient.buildChatPackets("x".repeat(70), true).length == 2,
+                "LongerMessages splits chat into 64-byte chunks");
         check(ClassicClient.packetSize(0x1A) == 86 && ClassicClient.packetSize(0x1B) == 2,
                 "selection cuboid create and remove packets have fixed sizes");
         testClassicServerConnection();
@@ -243,21 +248,23 @@ public final class Zephyr {
                     writeTestString(identification, 2, "Test server");
                     writeTestString(identification, 66, "Loopback test");
                     out.write(identification);
-                    out.write(ClassicClient.buildCpeExtInfo("Test server", 2));
+                    out.write(ClassicClient.buildCpeExtInfo("Test server", 3));
                     out.write(ClassicClient.buildCpeExtEntry("ExtPlayerList", 2));
                     out.write(ClassicClient.buildCpeExtEntry("TwoWayPing", 1));
+                    out.write(ClassicClient.buildCpeExtEntry("LongerMessages", 1));
                     out.flush();
 
                     byte[] extensionInfo = ClassicClient.readPacket(in);
                     if ((extensionInfo[0] & 0xFF) != 0x10
-                            || extensionInfo[65] != 0 || extensionInfo[66] != 9) {
+                            || extensionInfo[65] != 0 || extensionInfo[66] != 10) {
                         throw new IOException("Client advertised an incorrect CPE extension count");
                     }
                     String[] expectedExtensions = {
                         "ExtPlayerList", "EnvWeatherType", "HackControl", "BlockPermissions",
-                        "EnvColors", "SelectionCuboid", "HeldBlock", "SetHotbar", "TwoWayPing"
+                        "EnvColors", "SelectionCuboid", "HeldBlock", "SetHotbar",
+                        "TwoWayPing", "LongerMessages"
                     };
-                    int[] expectedVersions = {2, 1, 1, 1, 1, 1, 1, 1, 1};
+                    int[] expectedVersions = {2, 1, 1, 1, 1, 1, 1, 1, 1, 1};
                     for (int i = 0; i < expectedExtensions.length; i++) {
                         byte[] extensionEntry = ClassicClient.readPacket(in);
                         int version = (extensionEntry[65] & 0xFF) << 24
@@ -330,6 +337,15 @@ public final class Zephyr {
                     out.write(chunk);
                     out.write(new byte[]{4, 0, 2, 0, 2, 0, 2});
                     out.flush();
+
+                    byte[] firstChat = ClassicClient.readPacket(in);
+                    byte[] finalChat = ClassicClient.readPacket(in);
+                    if ((firstChat[0] & 0xFF) != 0x0D || firstChat[1] != 1
+                            || !readTestString(firstChat, 2, 64).equals("x".repeat(64))
+                            || (finalChat[0] & 0xFF) != 0x0D || finalChat[1] != 0
+                            || !readTestString(finalChat, 2, 64).equals("x".repeat(6))) {
+                        throw new IOException("LongerMessages chat packets were incorrectly framed");
+                    }
                 } catch (Throwable e) {
                     serverFailure.set(e);
                     loadedMap.completeExceptionally(e);
@@ -408,6 +424,7 @@ public final class Zephyr {
                 byte[] map = loadedMap.get(5, TimeUnit.SECONDS);
                 check(map.length == 8 && map[0] == 0 && map[7] == 7,
                         "Classic connection negotiates CPE and decompresses a server map");
+                client.sendChat("x".repeat(70));
                 PlayerListEntry player = listedPlayer.get(5, TimeUnit.SECONDS);
                 check(player.id == 42 && player.name.equals("Player42")
                                 && player.listName.equals("Builder")

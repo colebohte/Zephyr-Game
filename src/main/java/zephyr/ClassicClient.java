@@ -12,7 +12,9 @@ import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
 import java.util.zip.GZIPInputStream;
 
@@ -30,7 +32,8 @@ final class ClassicClient implements AutoCloseable {
         new CpeExtension("SelectionCuboid", 1),
         new CpeExtension("HeldBlock", 1),
         new CpeExtension("SetHotbar", 1),
-        new CpeExtension("TwoWayPing", 1)
+        new CpeExtension("TwoWayPing", 1),
+        new CpeExtension("LongerMessages", 1)
     };
 
     static {
@@ -91,6 +94,7 @@ final class ClassicClient implements AutoCloseable {
     private int serverExtensionsRemaining;
     private boolean serverExtInfoReceived;
     private boolean clientExtensionsSent;
+    private boolean serverSupportsLongerMessages;
     private ByteArrayOutputStream compressedMap;
 
     private ClassicClient(String host, int port, String username, String mppass, Listener listener) {
@@ -219,6 +223,24 @@ final class ClassicClient implements AutoCloseable {
                 | (packet[offset + 2] & 0xFF) << 8 | packet[offset + 3] & 0xFF;
     }
 
+    static byte[][] buildChatPackets(String message, boolean supportsLongerMessages) {
+        byte[] text = Objects.requireNonNull(message, "message").replace('&', '%')
+                .getBytes(StandardCharsets.ISO_8859_1);
+        if (text.length == 0) return new byte[0][];
+        List<byte[]> packets = new ArrayList<>((text.length + 63) / 64);
+        for (int offset = 0; offset < text.length; offset += 64) {
+            int length = Math.min(64, text.length - offset);
+            byte[] packet = new byte[66];
+            packet[0] = 0x0D;
+            packet[1] = (byte) (supportsLongerMessages
+                    ? offset + length < text.length ? 1 : 0 : 0xFF);
+            System.arraycopy(text, offset, packet, 2, length);
+            Arrays.fill(packet, 2 + length, packet.length, (byte) ' ');
+            packets.add(packet);
+        }
+        return packets.toArray(byte[][]::new);
+    }
+
     private static String readString(byte[] packet, int offset, int length) {
         int end = offset + length;
         while (end > offset && (packet[end - 1] == 0 || packet[end - 1] == ' ')) end--;
@@ -300,6 +322,10 @@ final class ClassicClient implements AutoCloseable {
                 sendClientExtensionsIfReady();
             }
             case 0x11 -> {
+                String extensionName = readString(packet, 1, 64);
+                if (extensionName.equalsIgnoreCase("LongerMessages") && u32(packet, 65) >= 1) {
+                    serverSupportsLongerMessages = true;
+                }
                 serverExtensionsRemaining--;
                 sendClientExtensionsIfReady();
             }
@@ -373,10 +399,7 @@ final class ClassicClient implements AutoCloseable {
     }
 
     void sendChat(String message) throws IOException {
-        byte[] packet = new byte[66];
-        packet[0] = 0x0D;
-        writeString(packet, 2, message);
-        send(packet);
+        for (byte[] packet : buildChatPackets(message, serverSupportsLongerMessages)) send(packet);
     }
 
     void sendBlockChange(int x, int y, int z, boolean place, int block) throws IOException {
