@@ -21,6 +21,12 @@ final class ClassicClient implements AutoCloseable {
     static final int PROTOCOL_VERSION = 7;
     private static final int[] PACKET_SIZES = new int[256];
     private static final int MAX_MAP_VOLUME = 16_777_216;
+    private static final CpeExtension[] CLIENT_EXTENSIONS = {
+        new CpeExtension("ExtPlayerList", 2),
+        new CpeExtension("EnvWeatherType", 1),
+        new CpeExtension("HackControl", 1),
+        new CpeExtension("BlockPermissions", 1)
+    };
 
     static {
         setSize(0x00, 131); setSize(0x01, 1); setSize(0x02, 1); setSize(0x03, 1028);
@@ -49,6 +55,10 @@ final class ClassicClient implements AutoCloseable {
         void onEntityAdded(int id, String name, int x, int y, int z, int yaw, int pitch);
         void onPlayerListEntry(int id, String playerName, String listName, String groupName, int groupRank);
         void onPlayerListRemoved(int id);
+        void onWeatherChanged(int weatherType);
+        void onHackControl(boolean canFly, boolean canNoclip, boolean canSpeed,
+                           boolean canRespawn, boolean canUseThirdPerson, int jumpHeight);
+        void onBlockPermissions(int blockId, boolean canPlace, boolean canDelete);
         void onEntityMoved(int id, int x, int y, int z, int yaw, int pitch,
                            boolean relative, boolean hasPosition, boolean hasOrientation);
         void onEntityRemoved(int id);
@@ -56,6 +66,7 @@ final class ClassicClient implements AutoCloseable {
     }
 
     record ServerAddress(String host, int port) { }
+    private record CpeExtension(String name, int version) { }
 
     private final String host;
     private final int port;
@@ -280,14 +291,25 @@ final class ClassicClient implements AutoCloseable {
                     readString(packet, 3, 64), readString(packet, 67, 64),
                     readString(packet, 131, 64), packet[195] & 0xFF);
             case 0x18 -> listener.onPlayerListRemoved(u16(packet, 1));
+            case 0x1F -> {
+                int weather = packet[1] & 0xFF;
+                if (weather > 2) throw new IOException("Server sent an unsupported weather type: " + weather);
+                listener.onWeatherChanged(weather);
+            }
+            case 0x20 -> listener.onHackControl(packet[1] != 0, packet[2] != 0,
+                    packet[3] != 0, packet[4] != 0, packet[5] != 0, u16(packet, 6));
+            case 0x1C -> listener.onBlockPermissions(
+                    packet[1] & 0xFF, packet[2] != 0, packet[3] != 0);
             default -> { }
         }
     }
 
     private void sendClientExtensionsIfReady() throws IOException {
         if (!serverExtInfoReceived || serverExtensionsRemaining != 0 || clientExtensionsSent) return;
-        send(buildCpeExtInfo("Zephyr", 1));
-        send(buildCpeExtEntry("ExtPlayerList", 2));
+        send(buildCpeExtInfo("Zephyr", CLIENT_EXTENSIONS.length));
+        for (CpeExtension extension : CLIENT_EXTENSIONS) {
+            send(buildCpeExtEntry(extension.name, extension.version));
+        }
         clientExtensionsSent = true;
         listener.onStatus("CPE negotiation complete");
     }

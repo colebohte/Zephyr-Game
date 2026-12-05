@@ -102,6 +102,8 @@ public final class Zephyr {
     }
 
     private record ConnectionOptions(String address, String username, String mppass) { }
+    private record HackControl(
+            boolean canFly, boolean canNoclip, boolean canSpeed, int jumpHeight) { }
     private record PlayerListEntry(int id, String name, String listName, String groupName, int groupRank) {
         String displayName() {
             return listName.isBlank() ? name : listName;
@@ -150,11 +152,14 @@ public final class Zephyr {
         check(ClassicClient.packetSize(0x03) == 1028, "Classic map chunks use the fixed packet size");
         check(ClassicClient.packetSize(0x28) == 65, "map URL packets use the unextended CPE size");
         check(ClassicClient.packetSize(0x18) == 3, "ExtPlayerList removal uses a 16-bit player ID");
+        check(ClassicClient.packetSize(0x1F) == 2, "weather packets have a one-byte weather value");
+        check(ClassicClient.packetSize(0x20) == 8, "HackControl packets include permissions and jump height");
+        check(ClassicClient.packetSize(0x1C) == 4, "BlockPermissions packets include both action flags");
         testClassicServerConnection();
         BufferedImage frame = new BufferedImage(800, 600, BufferedImage.TYPE_INT_ARGB);
         Graphics2D graphics = frame.createGraphics();
         try {
-            new Renderer(world, 16.5, 12.0, 16.5, 0.6, -0.12, 0.25,
+            new Renderer(world, 16.5, 12.0, 16.5, 0.6, -0.12, 0.25, 0,
                     List.of(), 800, 600).draw(graphics);
         } finally {
             graphics.dispose();
@@ -198,6 +203,9 @@ public final class Zephyr {
         CompletableFuture<byte[]> loadedMap = new CompletableFuture<>();
         CompletableFuture<PlayerListEntry> listedPlayer = new CompletableFuture<>();
         CompletableFuture<Integer> removedPlayer = new CompletableFuture<>();
+        CompletableFuture<Integer> weatherType = new CompletableFuture<>();
+        CompletableFuture<HackControl> hackControl = new CompletableFuture<>();
+        CompletableFuture<boolean[]> blockPermissions = new CompletableFuture<>();
         AtomicReference<Throwable> serverFailure = new AtomicReference<>();
         try (ServerSocket server = new ServerSocket(0)) {
             Thread mockServer = new Thread(() -> {
@@ -220,16 +228,30 @@ public final class Zephyr {
                     out.flush();
 
                     byte[] extensionInfo = ClassicClient.readPacket(in);
-                    byte[] extensionEntry = ClassicClient.readPacket(in);
                     if ((extensionInfo[0] & 0xFF) != 0x10
-                            || extensionInfo[65] != 0 || extensionInfo[66] != 1
-                            || (extensionEntry[0] & 0xFF) != 0x11
-                            || !readTestString(extensionEntry, 1, 64).equals("ExtPlayerList")
-                            || extensionEntry[65] != 0 || extensionEntry[66] != 0
-                            || extensionEntry[67] != 0 || extensionEntry[68] != 2) {
-                        throw new IOException("Client did not negotiate ExtPlayerList v2 correctly");
+                            || extensionInfo[65] != 0 || extensionInfo[66] != 4) {
+                        throw new IOException("Client advertised an incorrect CPE extension count");
+                    }
+                    String[] expectedExtensions = {
+                        "ExtPlayerList", "EnvWeatherType", "HackControl", "BlockPermissions"
+                    };
+                    int[] expectedVersions = {2, 1, 1, 1};
+                    for (int i = 0; i < expectedExtensions.length; i++) {
+                        byte[] extensionEntry = ClassicClient.readPacket(in);
+                        int version = (extensionEntry[65] & 0xFF) << 24
+                                | (extensionEntry[66] & 0xFF) << 16
+                                | (extensionEntry[67] & 0xFF) << 8
+                                | extensionEntry[68] & 0xFF;
+                        if ((extensionEntry[0] & 0xFF) != 0x11
+                                || !readTestString(extensionEntry, 1, 64).equals(expectedExtensions[i])
+                                || version != expectedVersions[i]) {
+                            throw new IOException("Client advertised an unexpected CPE extension");
+                        }
                     }
 
+                    out.write(new byte[]{0x1F, 2});
+                    out.write(new byte[]{0x20, 1, 1, 1, 0, 1, 0, 64});
+                    out.write(new byte[]{0x1C, 1, 0, 1});
                     byte[] player = new byte[196];
                     player[0] = 0x16;
                     player[2] = 42;
@@ -289,6 +311,19 @@ public final class Zephyr {
                         @Override public void onPlayerListRemoved(int id) {
                             removedPlayer.complete(id);
                         }
+                        @Override public void onWeatherChanged(int weather) {
+                            weatherType.complete(weather);
+                        }
+                        @Override public void onHackControl(
+                                boolean canFly, boolean canNoclip, boolean canSpeed,
+                                boolean canRespawn, boolean canUseThirdPerson, int jumpHeight) {
+                            hackControl.complete(new HackControl(
+                                    canFly, canNoclip, canSpeed, jumpHeight));
+                        }
+                        @Override public void onBlockPermissions(
+                                int blockId, boolean canPlace, boolean canDelete) {
+                            if (blockId == 1) blockPermissions.complete(new boolean[]{canPlace, canDelete});
+                        }
                         @Override public void onEntityMoved(int id, int x, int y, int z, int yaw, int pitch,
                                                             boolean relative, boolean hasPosition,
                                                             boolean hasOrientation) { }
@@ -310,6 +345,15 @@ public final class Zephyr {
                         "ExtPlayerList entries decode their names and group metadata");
                 check(removedPlayer.get(5, TimeUnit.SECONDS) == 42,
                         "ExtPlayerList removal decodes its 16-bit player ID");
+                check(weatherType.get(5, TimeUnit.SECONDS) == 2,
+                        "EnvWeatherType decodes snowy weather");
+                HackControl control = hackControl.get(5, TimeUnit.SECONDS);
+                check(control.canFly && control.canNoclip && control.canSpeed
+                                && control.jumpHeight == 64,
+                        "HackControl decodes flight, noclip, speed, and jump-height permissions");
+                boolean[] permissions = blockPermissions.get(5, TimeUnit.SECONDS);
+                check(!permissions[0] && permissions[1],
+                        "BlockPermissions decodes placement and deletion independently");
                 if (serverFailure.get() != null) {
                     throw new AssertionError("Mock Classic server failed", serverFailure.get());
                 }
@@ -362,6 +406,8 @@ public final class Zephyr {
                 System.getProperty("user.home"), ".zephyr", "worlds", "meadow.zph");
         private World world;
         private final boolean[] keys = new boolean[512];
+        private final boolean[] canPlaceBlock = new boolean[256];
+        private final boolean[] canDeleteBlock = new boolean[256];
         private final Map<Integer, PlayerState> players = new HashMap<>();
         private final Map<Integer, PlayerListEntry> playerList = new TreeMap<>();
         private final ArrayDeque<String> chat = new ArrayDeque<>();
@@ -378,7 +424,9 @@ public final class Zephyr {
         private double yaw = 0.6;
         private double pitch = -0.12;
         private double timeOfDay = 0.25;
+        private double jumpVelocity = 7.0;
         private int selected;
+        private int weatherType;
         private int lastMouseX = -1;
         private int lastMouseY = -1;
         private long lastFrameNanos = System.nanoTime();
@@ -390,6 +438,10 @@ public final class Zephyr {
         private boolean onlinePositionReady;
         private boolean paused;
         private boolean showPlayerList;
+        private boolean serverHackControlReceived;
+        private boolean serverCanFly;
+        private boolean serverCanNoclip;
+        private boolean serverCanSpeed;
         private boolean dayCycle = true;
         private boolean dirty;
         private String status = "Welcome to Zephyr";
@@ -419,6 +471,8 @@ public final class Zephyr {
             setPreferredSize(new Dimension(1100, 700));
             setFocusable(true);
             setFocusTraversalKeysEnabled(false);
+            java.util.Arrays.fill(canPlaceBlock, true);
+            java.util.Arrays.fill(canDeleteBlock, true);
             addKeyListener(this);
             MouseAdapter mouse = new MouseAdapter() {
                 @Override public void mousePressed(MouseEvent e) {
@@ -457,7 +511,10 @@ public final class Zephyr {
             addMouseWheelListener(mouse);
             timer = new Timer(16, event -> tick());
             timer.start();
-            if (options != null) connect(options);
+            if (options != null) {
+                creative = false;
+                connect(options);
+            }
         }
 
         private void tick() {
@@ -549,6 +606,37 @@ public final class Zephyr {
                                 onUi(() -> playerList.remove(id));
                             }
 
+                            @Override public void onWeatherChanged(int weather) {
+                                onUi(() -> weatherType = weather);
+                            }
+
+                            @Override public void onHackControl(
+                                    boolean canFly, boolean canNoclip, boolean canSpeed,
+                                    boolean canRespawn, boolean canUseThirdPerson, int jumpHeight) {
+                                onUi(() -> {
+                                    serverHackControlReceived = true;
+                                    serverCanFly = canFly;
+                                    serverCanNoclip = canNoclip;
+                                    serverCanSpeed = canSpeed;
+                                    jumpVelocity = jumpHeight == 0xFFFF ? 7.0
+                                            : Math.sqrt(36.0 * jumpHeight / 32.0);
+                                    if (!canFly && creative) {
+                                        creative = false;
+                                        velocityY = 0;
+                                    }
+                                });
+                            }
+
+                            @Override public void onBlockPermissions(
+                                    int blockId, boolean canPlace, boolean canDelete) {
+                                onUi(() -> {
+                                    if (blockId < canPlaceBlock.length) {
+                                        canPlaceBlock[blockId] = canPlace;
+                                        canDeleteBlock[blockId] = canDelete;
+                                    }
+                                });
+                            }
+
                             @Override public void onEntityMoved(
                                     int id, int bx, int by, int bz, int playerYaw, int playerPitch,
                                     boolean relative, boolean hasPosition, boolean hasOrientation) {
@@ -606,20 +694,25 @@ public final class Zephyr {
             if (length > 0) {
                 forward /= length;
                 sideways /= length;
-                double speed = creative || keys[KeyEvent.VK_CONTROL] ? 9.0 : 4.5;
+                boolean speedAllowed = client == null || !serverHackControlReceived || serverCanSpeed;
+                double speed = creative || keys[KeyEvent.VK_CONTROL] && speedAllowed ? 9.0 : 4.5;
                 double dx = (Math.sin(yaw) * forward + Math.cos(yaw) * sideways) * speed * dt;
                 double dz = (Math.cos(yaw) * forward - Math.sin(yaw) * sideways) * speed * dt;
-                if (creative || !collides(x + dx, y, z)) x += dx;
-                if (creative || !collides(x, y, z + dz)) z += dz;
+                boolean noClip = creative && (client == null
+                        || !serverHackControlReceived || serverCanNoclip);
+                if (noClip || !collides(x + dx, y, z)) x += dx;
+                if (noClip || !collides(x, y, z + dz)) z += dz;
             }
 
             if (creative) {
-                y += axis(KeyEvent.VK_SPACE, KeyEvent.VK_SHIFT) * 9.0 * dt;
+                double nextY = y + axis(KeyEvent.VK_SPACE, KeyEvent.VK_SHIFT) * 9.0 * dt;
+                boolean noClip = client == null || !serverHackControlReceived || serverCanNoclip;
+                if (noClip || !collides(x, nextY, z)) y = nextY;
                 y = clamp(y, 1.0, world.height - 2.0);
                 velocityY = 0;
                 return;
             }
-            if (keys[KeyEvent.VK_SPACE] && onGround()) velocityY = 7.0;
+            if (keys[KeyEvent.VK_SPACE] && onGround()) velocityY = jumpVelocity;
             if (keys[KeyEvent.VK_SHIFT]) velocityY = -5.0;
             velocityY -= 18.0 * dt;
             double nextY = y + velocityY * dt;
@@ -677,6 +770,14 @@ public final class Zephyr {
             Hit hit = world.raycast(x, eyeY, z, Math.sin(yaw) * Math.cos(pitch),
                     Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch), 7.0);
             if (hit == null) return;
+            int permissionBlock = place ? hotbar[selected].classicId()
+                    : world.get(hit.x, hit.y, hit.z).classicId();
+            boolean permitted = place ? canPlaceBlock[permissionBlock] : canDeleteBlock[permissionBlock];
+            if (!permitted) {
+                status = place ? "The server prevents placing this block"
+                        : "The server prevents deleting this block";
+                return;
+            }
             if (place) {
                 if (hit.previous == null) return;
                 Block block = hotbar[selected];
@@ -758,7 +859,7 @@ public final class Zephyr {
             super.paintComponent(graphics);
             Graphics2D g = (Graphics2D) graphics.create();
             g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            new Renderer(world, x, y + 1.62, z, yaw, pitch, timeOfDay, players.values(),
+            new Renderer(world, x, y + 1.62, z, yaw, pitch, timeOfDay, weatherType, players.values(),
                     getWidth(), getHeight()).draw(g);
             drawHud(g);
             drawPlayerList(g);
@@ -921,6 +1022,10 @@ public final class Zephyr {
             if (code == KeyEvent.VK_EQUALS) selected = 11;
             if (code == KeyEvent.VK_OPEN_BRACKET) selected = 12;
             if (code == KeyEvent.VK_G) {
+                if (client != null && serverHackControlReceived && !serverCanFly) {
+                    status = "The server has disabled flying";
+                    return;
+                }
                 creative = !creative;
                 velocityY = 0;
                 status = creative ? "Creative flight enabled" : "Creative flight disabled";
@@ -967,13 +1072,15 @@ public final class Zephyr {
         private final double yaw;
         private final double pitch;
         private final double timeOfDay;
+        private final int weatherType;
         private final Iterable<PlayerState> players;
         private final int width;
         private final int height;
         private final double focal;
 
         Renderer(World world, double cameraX, double cameraY, double cameraZ,
-                 double yaw, double pitch, double timeOfDay, Iterable<PlayerState> players,
+                 double yaw, double pitch, double timeOfDay, int weatherType,
+                 Iterable<PlayerState> players,
                  int width, int height) {
             this.world = world;
             this.cameraX = cameraX;
@@ -982,6 +1089,7 @@ public final class Zephyr {
             this.yaw = yaw;
             this.pitch = pitch;
             this.timeOfDay = timeOfDay;
+            this.weatherType = weatherType;
             this.players = players;
             this.width = width;
             this.height = height;
@@ -1054,8 +1162,29 @@ public final class Zephyr {
                 g.setColor(new Color(22, 35, 40, 35));
                 g.drawPolygon(polygon);
             }
+            drawWeather(g);
             drawPlayers(g);
             drawTarget(g);
+        }
+
+        private void drawWeather(Graphics2D g) {
+            if (weatherType == 0) return;
+            long tick = System.nanoTime() / 35_000_000L;
+            if (weatherType == 1) {
+                g.setColor(new Color(190, 208, 225, 125));
+                for (int i = 0; i < 180; i++) {
+                    int px = (int) Math.floorMod(i * 83L + tick * 3, width);
+                    int py = (int) Math.floorMod(i * 47L + tick * 11, height);
+                    g.drawLine(px, py, px - 4, py + 11);
+                }
+            } else if (weatherType == 2) {
+                g.setColor(new Color(245, 249, 255, 190));
+                for (int i = 0; i < 110; i++) {
+                    int px = (int) Math.floorMod(i * 71L + tick, width);
+                    int py = (int) Math.floorMod(i * 53L + tick * 3, height);
+                    g.fillOval(px, py, 3, 3);
+                }
+            }
         }
 
         private void drawPlayers(Graphics2D g) {
