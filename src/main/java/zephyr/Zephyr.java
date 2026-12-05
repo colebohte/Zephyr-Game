@@ -166,6 +166,7 @@ public final class Zephyr {
                 "selection cuboid create and remove packets have fixed sizes");
         check(ClassicClient.packetSize(0x14) == 3 && ClassicClient.packetSize(0x2D) == 3,
                 "held-block and hotbar packets have fixed sizes");
+        check(ClassicClient.packetSize(0x2B) == 4, "two-way ping packets carry a 16-bit identifier");
         check(ClassicClient.packetSize(0x1A) == 86 && ClassicClient.packetSize(0x1B) == 2,
                 "selection cuboid create and remove packets have fixed sizes");
         testClassicServerConnection();
@@ -242,20 +243,21 @@ public final class Zephyr {
                     writeTestString(identification, 2, "Test server");
                     writeTestString(identification, 66, "Loopback test");
                     out.write(identification);
-                    out.write(ClassicClient.buildCpeExtInfo("Test server", 1));
+                    out.write(ClassicClient.buildCpeExtInfo("Test server", 2));
                     out.write(ClassicClient.buildCpeExtEntry("ExtPlayerList", 2));
+                    out.write(ClassicClient.buildCpeExtEntry("TwoWayPing", 1));
                     out.flush();
 
                     byte[] extensionInfo = ClassicClient.readPacket(in);
                     if ((extensionInfo[0] & 0xFF) != 0x10
-                            || extensionInfo[65] != 0 || extensionInfo[66] != 8) {
+                            || extensionInfo[65] != 0 || extensionInfo[66] != 9) {
                         throw new IOException("Client advertised an incorrect CPE extension count");
                     }
                     String[] expectedExtensions = {
                         "ExtPlayerList", "EnvWeatherType", "HackControl", "BlockPermissions",
-                        "EnvColors", "SelectionCuboid", "HeldBlock", "SetHotbar"
+                        "EnvColors", "SelectionCuboid", "HeldBlock", "SetHotbar", "TwoWayPing"
                     };
-                    int[] expectedVersions = {2, 1, 1, 1, 1, 1, 1, 1};
+                    int[] expectedVersions = {2, 1, 1, 1, 1, 1, 1, 1, 1};
                     for (int i = 0; i < expectedExtensions.length; i++) {
                         byte[] extensionEntry = ClassicClient.readPacket(in);
                         int version = (extensionEntry[65] & 0xFF) << 24
@@ -267,6 +269,14 @@ public final class Zephyr {
                                 || version != expectedVersions[i]) {
                             throw new IOException("Client advertised an unexpected CPE extension");
                         }
+                    }
+
+                    out.write(new byte[]{0x2B, 1, 0x12, 0x34});
+                    out.flush();
+                    byte[] pingReply = ClassicClient.readPacket(in);
+                    if ((pingReply[0] & 0xFF) != 0x2B || pingReply[1] != 1
+                            || pingReply[2] != 0x12 || pingReply[3] != 0x34) {
+                        throw new IOException("Client did not answer the CPE two-way ping");
                     }
 
                     out.write(new byte[]{0x1F, 2});
