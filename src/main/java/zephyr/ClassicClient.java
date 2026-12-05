@@ -37,7 +37,8 @@ final class ClassicClient implements AutoCloseable {
         new CpeExtension("TextColors", 1),
         new CpeExtension("PlayerClick", 1),
         new CpeExtension("ExtEntityPositions", 1),
-        new CpeExtension("ExtEntityTeleport", 1)
+        new CpeExtension("ExtEntityTeleport", 1),
+        new CpeExtension("BlockDefinitions", 1)
     };
 
     static {
@@ -49,7 +50,7 @@ final class ClassicClient implements AutoCloseable {
         setSize(0x14, 3); setSize(0x15, 134); setSize(0x16, 196); setSize(0x17, 130);
         setSize(0x18, 3); setSize(0x19, 8); setSize(0x1A, 86); setSize(0x1B, 2);
         setSize(0x1C, 4); setSize(0x1D, 66); setSize(0x1E, 69); setSize(0x1F, 2);
-        setSize(0x20, 8); setSize(0x21, 138); setSize(0x22, 15); setSize(0x23, 86);
+        setSize(0x20, 8); setSize(0x21, 138); setSize(0x22, 15); setSize(0x23, 80);
         setSize(0x24, 2); setSize(0x25, 85); setSize(0x26, 1282); setSize(0x27, 6);
         setSize(0x28, 65); setSize(0x29, 6); setSize(0x2A, 7); setSize(0x2B, 4);
         setSize(0x2C, 3); setSize(0x2D, 3); setSize(0x2E, 9); setSize(0x2F, 16);
@@ -77,6 +78,10 @@ final class ClassicClient implements AutoCloseable {
         void onHackControl(boolean canFly, boolean canNoclip, boolean canSpeed,
                            boolean canRespawn, boolean canUseThirdPerson, int jumpHeight);
         void onBlockPermissions(int blockId, boolean canPlace, boolean canDelete);
+        void onBlockDefined(int blockId, String name, int collideType, int topTexture,
+                            int sideTexture, int bottomTexture, boolean blocksLight,
+                            int shape, int drawType);
+        void onBlockUndefined(int blockId);
         void onEntityMoved(int id, int x, int y, int z, int yaw, int pitch,
                            boolean relative, boolean hasPosition, boolean hasOrientation);
         void onEntityRemoved(int id);
@@ -104,6 +109,7 @@ final class ClassicClient implements AutoCloseable {
     private boolean serverSupportsHeldBlock;
     private boolean serverSupportsExtEntityPositions;
     private boolean serverSupportsExtEntityTeleport;
+    private boolean serverSupportsBlockDefinitions;
     private ByteArrayOutputStream compressedMap;
 
     private ClassicClient(String host, int port, String username, String mppass, Listener listener) {
@@ -375,6 +381,9 @@ final class ClassicClient implements AutoCloseable {
                 if (extensionName.equalsIgnoreCase("ExtEntityTeleport") && u32(packet, 65) >= 1) {
                     serverSupportsExtEntityTeleport = true;
                 }
+                if (extensionName.equalsIgnoreCase("BlockDefinitions") && u32(packet, 65) >= 1) {
+                    serverSupportsBlockDefinitions = true;
+                }
                 if (extensionName.equalsIgnoreCase("HeldBlock") && u32(packet, 65) >= 1) {
                     serverSupportsHeldBlock = true;
                 }
@@ -406,6 +415,17 @@ final class ClassicClient implements AutoCloseable {
             }
             case 0x20 -> listener.onHackControl(packet[1] != 0, packet[2] != 0,
                     packet[3] != 0, packet[4] != 0, packet[5] != 0, u16(packet, 6));
+            case 0x23 -> {
+                if (serverSupportsBlockDefinitions) {
+                    listener.onBlockDefined(packet[1] & 0xFF, readString(packet, 2, 64),
+                            packet[66] & 0xFF, packet[68] & 0xFF, packet[69] & 0xFF,
+                            packet[70] & 0xFF, packet[71] == 0,
+                            packet[74] & 0xFF, packet[75] & 0xFF);
+                }
+            }
+            case 0x24 -> {
+                if (serverSupportsBlockDefinitions) listener.onBlockUndefined(packet[1] & 0xFF);
+            }
             case 0x2D -> listener.onHotbarSlot(packet[2] & 0xFF, packet[1] & 0xFF);
             case 0x27 -> {
                 int code = packet[5] & 0xFF;

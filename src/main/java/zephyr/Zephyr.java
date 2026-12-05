@@ -22,6 +22,7 @@ import java.awt.event.KeyListener;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.event.MouseWheelEvent;
+import java.awt.geom.AffineTransform;
 import java.awt.geom.Point2D;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
@@ -116,6 +117,9 @@ public final class Zephyr {
             int id, String name, int x, int y, int z, int yaw, int pitch) { }
     private record EntityMoveState(
             int id, int x, int y, int z, int yaw, int pitch, boolean relative) { }
+    private record BlockDefinitionState(
+            int id, String name, int collideType, int topTexture, int sideTexture,
+            int bottomTexture, boolean blocksLight, int shape, int drawType) { }
     private record PlayerListEntry(int id, String name, String listName, String groupName, int groupRank) {
         String displayName() {
             return listName.isBlank() ? name : listName;
@@ -146,6 +150,14 @@ public final class Zephyr {
         check(world.get(3, 20, 3) == Block.STONE, "blocks can be placed");
         world.set(4, 20, 3, Block.CRYSTAL_ORE);
         check(world.get(4, 20, 3).ore, "ore blocks can be placed");
+        Block serverBlock = Block.fromClassicId(200);
+        world.set(5, 20, 3, serverBlock);
+        check(serverBlock.classicId() == 200 && serverBlock != Block.STONE
+                        && serverBlock.texture(0).getRGB(0, 0) != serverBlock.texture(0).getRGB(1, 0),
+                "unknown server block IDs retain identity and receive generated textures");
+        World customBlockMap = World.fromClassicMap(1, 1, 1, new byte[]{(byte) 200});
+        check(customBlockMap.get(0, 0, 0).classicId() == 200,
+                "Classic map loading preserves unknown block IDs");
         check(world.get(-1, 5, 3) == Block.AIR, "out-of-bounds blocks are air");
         check(world.raycast(1.5, 20.5, 3.5, 1, 0, 0, 5).block == Block.STONE,
                 "raycast selects a block");
@@ -174,6 +186,8 @@ public final class Zephyr {
         check(ClassicClient.packetSize(0x2B) == 4, "two-way ping packets carry a 16-bit identifier");
         check(ClassicClient.packetSize(0x27) == 6, "TextColors packets carry RGBA and a format code");
         check(ClassicClient.packetSize(0x22) == 15, "PlayerClick packets carry target and block-face data");
+        check(ClassicClient.packetSize(0x23) == 80 && ClassicClient.packetSize(0x24) == 2,
+                "BlockDefinitions create and remove packets use their protocol sizes");
         check(ClassicClient.packetSize(0x36) == 11,
                 "ExtEntityTeleport packets have their base CPE framing size");
         byte[] classicChat = ClassicClient.buildChatPackets("hello", false)[0];
@@ -210,6 +224,8 @@ public final class Zephyr {
                 check(saved.world.get(3, 20, 3) == Block.STONE, "saved worlds keep placed blocks");
                 check(saved.world.get(4, 20, 3) == Block.CRYSTAL_ORE,
                         "saved worlds keep new ore blocks");
+                check(saved.world.get(5, 20, 3).classicId() == 200,
+                        "saved worlds keep server-defined block IDs");
                 check(saved.x == 2.5 && saved.z == 4.5 && saved.creative,
                         "saved worlds keep player state");
                 check(saved.selected == 12 && saved.timeOfDay == 0.4 && saved.dayCycle,
@@ -244,6 +260,8 @@ public final class Zephyr {
         CompletableFuture<EntitySpawnState> extendedSpawn = new CompletableFuture<>();
         CompletableFuture<EntityMoveState> extendedMove = new CompletableFuture<>();
         CompletableFuture<EntityMoveState> extendedTeleport = new CompletableFuture<>();
+        CompletableFuture<BlockDefinitionState> definedBlock = new CompletableFuture<>();
+        CompletableFuture<Integer> undefinedBlock = new CompletableFuture<>();
         AtomicReference<Throwable> serverFailure = new AtomicReference<>();
         try (ServerSocket server = new ServerSocket(0)) {
             Thread mockServer = new Thread(() -> {
@@ -261,7 +279,7 @@ public final class Zephyr {
                     writeTestString(identification, 2, "Test server");
                     writeTestString(identification, 66, "Loopback test");
                     out.write(identification);
-                    out.write(ClassicClient.buildCpeExtInfo("Test server", 7));
+                    out.write(ClassicClient.buildCpeExtInfo("Test server", 8));
                     out.write(ClassicClient.buildCpeExtEntry("ExtPlayerList", 2));
                     out.write(ClassicClient.buildCpeExtEntry("TwoWayPing", 1));
                     out.write(ClassicClient.buildCpeExtEntry("LongerMessages", 1));
@@ -269,20 +287,21 @@ public final class Zephyr {
                     out.write(ClassicClient.buildCpeExtEntry("ExtEntityPositions", 1));
                     out.write(ClassicClient.buildCpeExtEntry("ExtEntityTeleport", 1));
                     out.write(ClassicClient.buildCpeExtEntry("HeldBlock", 1));
+                    out.write(ClassicClient.buildCpeExtEntry("BlockDefinitions", 1));
                     out.flush();
 
                     byte[] extensionInfo = ClassicClient.readPacket(in);
                     if ((extensionInfo[0] & 0xFF) != 0x10
-                            || extensionInfo[65] != 0 || extensionInfo[66] != 14) {
+                            || extensionInfo[65] != 0 || extensionInfo[66] != 15) {
                         throw new IOException("Client advertised an incorrect CPE extension count");
                     }
                     String[] expectedExtensions = {
                         "ExtPlayerList", "EnvWeatherType", "HackControl", "BlockPermissions",
                         "EnvColors", "SelectionCuboid", "HeldBlock", "SetHotbar",
                         "TwoWayPing", "LongerMessages", "TextColors", "PlayerClick",
-                        "ExtEntityPositions", "ExtEntityTeleport"
+                        "ExtEntityPositions", "ExtEntityTeleport", "BlockDefinitions"
                     };
-                    int[] expectedVersions = {2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+                    int[] expectedVersions = {2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
                     for (int i = 0; i < expectedExtensions.length; i++) {
                         byte[] extensionEntry = ClassicClient.readPacket(in);
                         int version = (extensionEntry[65] & 0xFF) << 24
@@ -303,6 +322,21 @@ public final class Zephyr {
                             || pingReply[2] != 0x12 || pingReply[3] != 0x34) {
                         throw new IOException("Client did not answer the CPE two-way ping");
                     }
+
+                    byte[] defineBlockPacket = new byte[80];
+                    defineBlockPacket[0] = 0x23;
+                    defineBlockPacket[1] = (byte) 200;
+                    writeTestString(defineBlockPacket, 2, "Emerald Block");
+                    defineBlockPacket[66] = 2;
+                    defineBlockPacket[67] = (byte) 128;
+                    defineBlockPacket[68] = 11;
+                    defineBlockPacket[69] = 22;
+                    defineBlockPacket[70] = 33;
+                    defineBlockPacket[71] = 0;
+                    defineBlockPacket[74] = 16;
+                    defineBlockPacket[75] = 1;
+                    out.write(defineBlockPacket);
+                    out.write(new byte[]{0x24, (byte) 201});
 
                     byte[] extendedSpawnPacket = new byte[80];
                     extendedSpawnPacket[0] = 0x07;
@@ -486,6 +520,18 @@ public final class Zephyr {
                                 int blockId, boolean canPlace, boolean canDelete) {
                             if (blockId == 1) blockPermissions.complete(new boolean[]{canPlace, canDelete});
                         }
+                        @Override public void onBlockDefined(
+                                int id, String name, int collideType, int topTexture, int sideTexture,
+                                int bottomTexture, boolean blocksLight, int shape, int drawType) {
+                            Block.fromClassicId(id).applyServerDefinition(name, collideType,
+                                    topTexture, sideTexture, bottomTexture, blocksLight, shape, drawType);
+                            definedBlock.complete(new BlockDefinitionState(id, name, collideType,
+                                    topTexture, sideTexture, bottomTexture, blocksLight, shape, drawType));
+                        }
+                        @Override public void onBlockUndefined(int id) {
+                            Block.fromClassicId(id).resetServerDefinition();
+                            undefinedBlock.complete(id);
+                        }
                         @Override public void onEntityMoved(int id, int x, int y, int z, int yaw, int pitch,
                                                             boolean relative, boolean hasPosition,
                                                             boolean hasOrientation) {
@@ -570,6 +616,18 @@ public final class Zephyr {
                 boolean[] permissions = blockPermissions.get(5, TimeUnit.SECONDS);
                 check(!permissions[0] && permissions[1],
                         "BlockPermissions decodes placement and deletion independently");
+                BlockDefinitionState definition = definedBlock.get(5, TimeUnit.SECONDS);
+                Block customBlock = Block.fromClassicId(definition.id);
+                check(definition.name.equals("Emerald Block") && definition.collideType == 2
+                                && definition.topTexture == 11 && definition.sideTexture == 22
+                                && definition.bottomTexture == 33 && definition.blocksLight
+                                && definition.shape == 16 && definition.drawType == 1
+                                && customBlock.label.equals("Emerald Block") && customBlock.solid
+                                && customBlock.opaque,
+                        "BlockDefinitions applies server block properties and texture IDs");
+                check(undefinedBlock.get(5, TimeUnit.SECONDS) == 201
+                                && Block.fromClassicId(201).label.equals("Block 201"),
+                        "BlockDefinitions undefines a custom block back to its fallback");
                 if (serverFailure.get() != null) {
                     throw new AssertionError("Mock Classic server failed", serverFailure.get());
                 }
@@ -945,6 +1003,18 @@ public final class Zephyr {
                                         canDeleteBlock[blockId] = canDelete;
                                     }
                                 });
+                            }
+
+                            @Override public void onBlockDefined(
+                                    int id, String name, int collideType, int topTexture, int sideTexture,
+                                    int bottomTexture, boolean blocksLight, int shape, int drawType) {
+                                onUi(() -> Block.fromClassicId(id).applyServerDefinition(name,
+                                        collideType, topTexture, sideTexture, bottomTexture,
+                                        blocksLight, shape, drawType));
+                            }
+
+                            @Override public void onBlockUndefined(int id) {
+                                onUi(() -> Block.fromClassicId(id).resetServerDefinition());
                             }
 
                             @Override public void onEntityMoved(
@@ -1557,7 +1627,7 @@ public final class Zephyr {
                 for (int bz = minZ; bz <= maxZ; bz++) {
                     for (int by = 0; by < world.height; by++) {
                         Block block = world.get(bx, by, bz);
-                        if (!block.solid && block != Block.WATER) continue;
+                        if (!block.renderable) continue;
                         double dx = bx + 0.5 - cameraX;
                         double dz = bz + 0.5 - cameraZ;
                         if (dx * dx + dz * dz > 625) continue;
@@ -1565,7 +1635,8 @@ public final class Zephyr {
                             int[] normal = NORMALS[side];
                             Block neighbor = world.get(
                                     bx + normal[0], by + normal[1], bz + normal[2]);
-                            if (neighbor.solid || neighbor == block) continue;
+                            if (neighbor.opaque || neighbor == block
+                                    || block.liquid && neighbor.liquid) continue;
                             double cx = bx + 0.5;
                             double cy = by + 0.5;
                             double cz = bz + 0.5;
@@ -1587,7 +1658,7 @@ public final class Zephyr {
                             if (visible) {
                                 double ambient = 0.30 + daylight * 0.70;
                                 double light = (side == 2 ? 1.0 : side == 3 ? 0.52 : 0.78) * ambient;
-                                Color faceColor = shade(block.color, light);
+                                Color faceColor = shade(block.faceColor(side), light);
                                 if (side == 3 && environmentColors[3] != null) {
                                     faceColor = blend(faceColor, environmentColors[3], 0.35);
                                 }
@@ -1595,7 +1666,8 @@ public final class Zephyr {
                                     double fog = clamp((depthSum / 4.0 - 12.0) / 18.0, 0, 0.88);
                                     faceColor = blend(faceColor, environmentColors[2], fog);
                                 }
-                                faces.add(new Face(points, depthSum / 4.0, faceColor));
+                                faces.add(new Face(points, depthSum / 4.0, faceColor,
+                                        block.texture(side)));
                             }
                         }
                     }
@@ -1612,6 +1684,7 @@ public final class Zephyr {
                 Polygon polygon = new Polygon(xs, ys, 4);
                 g.setColor(face.color);
                 g.fillPolygon(polygon);
+                drawTexturedFace(g, face.texture, face.points);
                 g.setColor(new Color(22, 35, 40, 35));
                 g.drawPolygon(polygon);
             }
@@ -1758,6 +1831,40 @@ public final class Zephyr {
                     (int) (color.getBlue() * light), color.getAlpha());
         }
 
+        private static void drawTexturedFace(
+                Graphics2D g, BufferedImage texture, Point2D.Double[] points) {
+            Shape previousClip = g.getClip();
+            int size = texture.getWidth();
+            drawTextureTriangle(g, texture, points[0], points[1], points[2],
+                    new AffineTransform(
+                            (points[1].x - points[0].x) / size,
+                            (points[1].y - points[0].y) / size,
+                            (points[2].x - points[1].x) / size,
+                            (points[2].y - points[1].y) / size,
+                            points[0].x, points[0].y), previousClip);
+            drawTextureTriangle(g, texture, points[0], points[2], points[3],
+                    new AffineTransform(
+                            (points[2].x - points[3].x) / size,
+                            (points[2].y - points[3].y) / size,
+                            (points[3].x - points[0].x) / size,
+                            (points[3].y - points[0].y) / size,
+                            points[0].x, points[0].y), previousClip);
+            g.setClip(previousClip);
+        }
+
+        private static void drawTextureTriangle(Graphics2D g, BufferedImage texture,
+                                                Point2D.Double a, Point2D.Double b,
+                                                Point2D.Double c, AffineTransform transform,
+                                                Shape previousClip) {
+            Polygon clip = new Polygon(
+                    new int[]{(int) a.x, (int) b.x, (int) c.x},
+                    new int[]{(int) a.y, (int) b.y, (int) c.y}, 3);
+            g.setClip(previousClip);
+            g.clip(clip);
+            g.drawImage(texture, transform, null);
+            g.setClip(previousClip);
+        }
+
         private static Color blend(Color from, Color to, double amount) {
             double t = clamp(amount, 0, 1);
             return new Color((int) (from.getRed() + (to.getRed() - from.getRed()) * t),
@@ -1769,11 +1876,13 @@ public final class Zephyr {
             final Point2D.Double[] points;
             final double depth;
             final Color color;
+            final BufferedImage texture;
 
-            Face(Point2D.Double[] points, double depth, Color color) {
+            Face(Point2D.Double[] points, double depth, Color color, BufferedImage texture) {
                 this.points = points;
                 this.depth = depth;
                 this.color = color;
+                this.texture = texture;
             }
         }
     }
@@ -1814,85 +1923,230 @@ public final class Zephyr {
         }
     }
 
-    private enum Block {
-        AIR(false, new Color(0, 0, 0), "Air"),
-        GRASS(true, new Color(94, 160, 77), "Grass"),
-        DIRT(true, new Color(135, 91, 56), "Dirt"),
-        STONE(true, new Color(126, 132, 135), "Stone"),
-        SAND(true, new Color(214, 196, 133), "Sand"),
-        WOOD(true, new Color(132, 95, 57), "Wood"),
-        LEAVES(true, new Color(71, 132, 72), "Leaves"),
-        COBBLESTONE(true, new Color(103, 108, 110), "Cobblestone"),
-        BRICK(true, new Color(164, 83, 64), "Brick"),
-        GLASS(true, new Color(176, 215, 225, 175), "Glass"),
-        WATER(false, new Color(43, 119, 205, 165), "Water"),
-        SNOW(true, new Color(231, 238, 241), "Snow"),
-        COAL_ORE(true, new Color(62, 66, 68), "Coal Ore", true),
-        IRON_ORE(true, new Color(180, 119, 91), "Iron Ore", true),
-        CRYSTAL_ORE(true, new Color(84, 191, 194), "Crystal Ore", true);
+    private static final class Block {
+        private static final Block[] CLASSIC_BLOCKS = new Block[256];
+        private static final int TEXTURE_SIZE = 16;
+        static final Block AIR = define(0, 0, false, false,
+                new Color(0, 0, 0, 0), "Air", false);
+        static final Block GRASS = define(2, 1, true, false,
+                new Color(94, 160, 77), "Grass", false);
+        static final Block DIRT = define(3, 2, true, false,
+                new Color(135, 91, 56), "Dirt", false);
+        static final Block STONE = define(1, 3, true, false,
+                new Color(126, 132, 135), "Stone", false);
+        static final Block SAND = define(12, 4, true, false,
+                new Color(214, 196, 133), "Sand", false);
+        static final Block WOOD = define(17, 5, true, false,
+                new Color(132, 95, 57), "Wood", false);
+        static final Block LEAVES = define(18, 6, true, false,
+                new Color(71, 132, 72), "Leaves", false);
+        static final Block COBBLESTONE = define(4, 7, true, false,
+                new Color(103, 108, 110), "Cobblestone", false);
+        static final Block BRICK = define(45, 8, true, false,
+                new Color(164, 83, 64), "Brick", false);
+        static final Block GLASS = define(20, 9, true, false,
+                new Color(176, 215, 225, 175), "Glass", false);
+        static final Block WATER = define(8, 10, false, true,
+                new Color(43, 119, 205, 165), "Water", false);
+        static final Block SNOW = define(36, 11, true, false,
+                new Color(231, 238, 241), "Snow", false);
+        static final Block COAL_ORE = define(16, 12, true, false,
+                new Color(62, 66, 68), "Coal Ore", true);
+        static final Block IRON_ORE = define(15, 13, true, false,
+                new Color(180, 119, 91), "Iron Ore", true);
+        static final Block CRYSTAL_ORE = define(14, 14, true, false,
+                new Color(84, 191, 194), "Crystal Ore", true);
 
-        final boolean solid;
-        final Color color;
-        final String label;
-        final boolean ore;
+        final int id;
+        final int legacySaveId;
+        volatile boolean solid;
+        volatile boolean liquid;
+        volatile boolean opaque;
+        volatile boolean renderable;
+        volatile Color color;
+        volatile String label;
+        volatile boolean ore;
+        private final boolean defaultSolid;
+        private final boolean defaultLiquid;
+        private final boolean defaultOpaque;
+        private final boolean defaultRenderable;
+        private final Color defaultColor;
+        private final String defaultLabel;
+        private final boolean defaultOre;
+        private final BufferedImage[] defaultTextures;
+        private final Color[] defaultFaceColors;
+        private volatile BufferedImage[] textures;
+        private volatile Color[] faceColors;
 
-        Block(boolean solid, Color color, String label) {
-            this(solid, color, label, false);
-        }
-
-        Block(boolean solid, Color color, String label, boolean ore) {
+        private Block(int id, int legacySaveId, boolean solid, boolean liquid,
+                      Color color, String label, boolean ore) {
+            this.id = id;
+            this.legacySaveId = legacySaveId;
             this.solid = solid;
+            this.liquid = liquid;
+            this.opaque = solid && id != 18 && id != 20;
+            this.renderable = id != 0;
             this.color = color;
             this.label = label;
             this.ore = ore;
+            this.defaultSolid = solid;
+            this.defaultLiquid = liquid;
+            this.defaultOpaque = opaque;
+            this.defaultRenderable = renderable;
+            this.defaultColor = color;
+            this.defaultLabel = label;
+            this.defaultOre = ore;
+            this.defaultTextures = new BufferedImage[6];
+            this.defaultFaceColors = new Color[6];
+            this.textures = new BufferedImage[6];
+            this.faceColors = new Color[6];
+            for (int face = 0; face < textures.length; face++) {
+                faceColors[face] = faceColorFor(id, color, face);
+                textures[face] = createTexture(id, faceColors[face], face);
+                defaultFaceColors[face] = faceColors[face];
+                defaultTextures[face] = textures[face];
+            }
         }
 
-        int classicId() {
-            return switch (this) {
-                case AIR -> 0;
-                case STONE -> 1;
-                case GRASS -> 2;
-                case DIRT -> 3;
-                case COBBLESTONE -> 4;
-                case WOOD -> 17;
-                case LEAVES -> 18;
-                case SAND -> 12;
-                case WATER -> 8;
-                case GLASS -> 20;
-                case BRICK -> 45;
-                case COAL_ORE -> 16;
-                case IRON_ORE -> 15;
-                case CRYSTAL_ORE -> 14;
-                case SNOW -> 36;
-            };
+        private static Block define(int id, int legacySaveId, boolean solid, boolean liquid,
+                                    Color color, String label, boolean ore) {
+            Block block = new Block(id, legacySaveId, solid, liquid, color, label, ore);
+            CLASSIC_BLOCKS[id] = block;
+            return block;
+        }
+
+        private static Color faceColorFor(int id, Color base, int face) {
+            if (id == 2 && face != 2) return new Color(135, 91, 56);
+            if (id == 17 && (face == 2 || face == 3)) return new Color(165, 126, 77);
+            return base;
+        }
+
+        private static BufferedImage createTexture(int id, Color base, int face) {
+            return createTexture(id, id, base, face);
+        }
+
+        private static BufferedImage createTexture(int id, int textureId, Color base, int face) {
+            BufferedImage texture = new BufferedImage(
+                    TEXTURE_SIZE, TEXTURE_SIZE, BufferedImage.TYPE_INT_ARGB);
+            Random random = new Random(((long) id << 32)
+                    ^ (long) textureId * 0x9E3779B97F4A7C15L ^ face * 7919L);
+            for (int y = 0; y < TEXTURE_SIZE; y++) {
+                for (int x = 0; x < TEXTURE_SIZE; x++) {
+                    int variation = random.nextInt(41) - 20;
+                    if (id == 45 && (y % 5 == 0
+                            || (y % 10 < 5 ? x % 8 == 0 : (x + 4) % 8 == 0))) {
+                        variation = -36;
+                    } else if (id == 17 && face != 2 && face != 3 && x % 4 == 0) {
+                        variation = -24;
+                    } else if ((id == 8 || id == 9) && y % 5 == 0) {
+                        variation = 18;
+                    }
+                    Color pixel = base;
+                    if (id == 2 && face != 2 && y < 2) {
+                        pixel = new Color(94, 160, 77);
+                    }
+                    int alpha = base.getAlpha() == 255 ? 112 : Math.min(82, base.getAlpha() / 2);
+                    if (id == 18 && (x * 7 + y * 11) % 17 == 0) alpha = 24;
+                    texture.setRGB(x, y, new Color(
+                            clamp(pixel.getRed() + variation, 0, 255),
+                            clamp(pixel.getGreen() + variation, 0, 255),
+                            clamp(pixel.getBlue() + variation, 0, 255), alpha).getRGB());
+                }
+            }
+            return texture;
         }
 
         static Block fromClassicId(int id) {
-            return switch (id) {
-                case 0 -> AIR;
-                case 1, 7 -> STONE;
-                case 2 -> GRASS;
-                case 3, 13 -> DIRT;
-                case 4 -> COBBLESTONE;
-                case 5, 17 -> WOOD;
-                case 6, 18 -> LEAVES;
-                case 8, 9 -> WATER;
-                case 10, 11 -> BRICK;
-                case 12 -> SAND;
-                case 14 -> CRYSTAL_ORE;
-                case 15 -> IRON_ORE;
-                case 16 -> COAL_ORE;
-                case 20 -> GLASS;
-                case 45 -> BRICK;
-                case 36 -> SNOW;
-                default -> STONE;
+            if (id < 0 || id >= CLASSIC_BLOCKS.length) {
+                throw new IllegalArgumentException("Classic block ID is outside the byte range");
+            }
+            Block block = CLASSIC_BLOCKS[id];
+            if (block != null) return block;
+            block = switch (id) {
+                case 7 -> new Block(id, -1, true, false,
+                        new Color(67, 67, 67), "Bedrock", false);
+                case 9 -> new Block(id, -1, false, true, WATER.color, "Water", false);
+                case 10, 11 -> new Block(id, -1, false, true,
+                        new Color(231, 104, 35, 185), "Lava", false);
+                case 13 -> new Block(id, -1, true, false,
+                        new Color(151, 145, 132), "Gravel", false);
+                default -> {
+                    Color generated = Color.getHSBColor(
+                            Math.floorMod(id * 67, 360) / 360.0f, 0.42f, 0.76f);
+                    yield new Block(id, -1, true, false, generated, "Block " + id, false);
+                }
             };
+            CLASSIC_BLOCKS[id] = block;
+            return block;
+        }
+
+        static Block fromLegacySaveId(int id) throws IOException {
+            for (Block block : CLASSIC_BLOCKS) {
+                if (block != null && block.legacySaveId == id) return block;
+            }
+            throw new IOException("Unknown block in legacy save");
+        }
+
+        int classicId() {
+            return id;
+        }
+
+        void applyServerDefinition(String name, int collideType, int topTexture,
+                                   int sideTexture, int bottomTexture, boolean blocksLight,
+                                   int shape, int drawType) {
+            boolean newLiquid = collideType == 1 || collideType == 5 || collideType == 6;
+            boolean newSolid = collideType == 2 || collideType == 3
+                    || collideType == 4 || collideType == 7;
+            Color topColor = textureColor(topTexture);
+            Color sideColor = textureColor(sideTexture);
+            Color bottomColor = textureColor(bottomTexture);
+            Color[] newFaceColors = new Color[6];
+            BufferedImage[] newTextures = new BufferedImage[6];
+            for (int face = 0; face < newFaceColors.length; face++) {
+                newFaceColors[face] = face == 2 ? topColor : face == 3 ? bottomColor : sideColor;
+                int textureId = face == 2 ? topTexture : face == 3 ? bottomTexture : sideTexture;
+                newTextures[face] = createTexture(id, textureId, newFaceColors[face], face);
+            }
+            this.solid = newSolid;
+            this.liquid = newLiquid;
+            this.opaque = blocksLight;
+            this.renderable = shape == 0 || drawType != 0;
+            this.color = sideColor;
+            this.label = name.isBlank() ? "Block " + id : name;
+            this.ore = false;
+            this.faceColors = newFaceColors;
+            this.textures = newTextures;
+        }
+
+        void resetServerDefinition() {
+            solid = defaultSolid;
+            liquid = defaultLiquid;
+            opaque = defaultOpaque;
+            renderable = defaultRenderable;
+            color = defaultColor;
+            label = defaultLabel;
+            ore = defaultOre;
+            faceColors = defaultFaceColors;
+            textures = defaultTextures;
+        }
+
+        private static Color textureColor(int textureId) {
+            float hue = Math.floorMod(textureId * 47, 360) / 360.0f;
+            return Color.getHSBColor(hue, 0.38f, 0.76f);
+        }
+
+        Color faceColor(int face) {
+            return faceColors[face];
+        }
+
+        BufferedImage texture(int face) {
+            return textures[face];
         }
     }
 
     private static final class World {
         private static final int SAVE_MAGIC = 0x5A455048;
-        private static final int SAVE_VERSION = 1;
+        private static final int SAVE_VERSION = 2;
         final int width;
         final int height;
         final int depth;
@@ -2080,7 +2334,7 @@ public final class Zephyr {
                     for (int bx = 0; bx < width; bx++) {
                         for (int by = 0; by < height; by++) {
                             for (int bz = 0; bz < depth; bz++) {
-                                out.writeByte(get(bx, by, bz).ordinal());
+                                out.writeByte(get(bx, by, bz).classicId());
                             }
                         }
                     }
@@ -2100,7 +2354,10 @@ public final class Zephyr {
             try (DataInputStream in = new DataInputStream(new BufferedInputStream(
                     new GZIPInputStream(Files.newInputStream(file))))) {
                 if (in.readInt() != SAVE_MAGIC) throw new IOException("Not a Zephyr world save");
-                if (in.readInt() != SAVE_VERSION) throw new IOException("Unsupported world save version");
+                int saveVersion = in.readInt();
+                if (saveVersion < 1 || saveVersion > SAVE_VERSION) {
+                    throw new IOException("Unsupported world save version");
+                }
                 int width = in.readInt();
                 int height = in.readInt();
                 int depth = in.readInt();
@@ -2127,13 +2384,12 @@ public final class Zephyr {
                     throw new IOException("Invalid player settings in save");
                 }
                 World world = new World(width, height, depth, seed, false);
-                Block[] blockTypes = Block.values();
                 for (int bx = 0; bx < width; bx++) {
                     for (int by = 0; by < height; by++) {
                         for (int bz = 0; bz < depth; bz++) {
                             int id = in.readUnsignedByte();
-                            if (id >= blockTypes.length) throw new IOException("Unknown block in save");
-                            Block block = blockTypes[id];
+                            Block block = saveVersion == 1
+                                    ? Block.fromLegacySaveId(id) : Block.fromClassicId(id);
                             world.blocks[bx][by][bz] = block;
                             if (block.solid && by > world.heights[bx][bz]) {
                                 world.heights[bx][bz] = by;
