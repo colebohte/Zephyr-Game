@@ -34,7 +34,8 @@ final class ClassicClient implements AutoCloseable {
         new CpeExtension("SetHotbar", 1),
         new CpeExtension("TwoWayPing", 1),
         new CpeExtension("LongerMessages", 1),
-        new CpeExtension("TextColors", 1)
+        new CpeExtension("TextColors", 1),
+        new CpeExtension("PlayerClick", 1)
     };
 
     static {
@@ -97,6 +98,7 @@ final class ClassicClient implements AutoCloseable {
     private boolean serverExtInfoReceived;
     private boolean clientExtensionsSent;
     private boolean serverSupportsLongerMessages;
+    private boolean serverSupportsPlayerClick;
     private ByteArrayOutputStream compressedMap;
 
     private ClassicClient(String host, int port, String username, String mppass, Listener listener) {
@@ -328,6 +330,9 @@ final class ClassicClient implements AutoCloseable {
                 if (extensionName.equalsIgnoreCase("LongerMessages") && u32(packet, 65) >= 1) {
                     serverSupportsLongerMessages = true;
                 }
+                if (extensionName.equalsIgnoreCase("PlayerClick") && u32(packet, 65) >= 1) {
+                    serverSupportsPlayerClick = true;
+                }
                 serverExtensionsRemaining--;
                 sendClientExtensionsIfReady();
             }
@@ -409,6 +414,28 @@ final class ClassicClient implements AutoCloseable {
 
     void sendChat(String message) throws IOException {
         for (byte[] packet : buildChatPackets(message, serverSupportsLongerMessages)) send(packet);
+    }
+
+    void sendPlayerClick(int button, boolean pressed, double yaw, double pitch, int targetId,
+                         int x, int y, int z, int face) throws IOException {
+        if (!serverSupportsPlayerClick) return;
+        if (button < 0 || button > 2 || targetId < 0 || targetId > 255
+                || x < 0 || x > 65535 || y < 0 || y > 65535 || z < 0 || z > 65535
+                || face < 0 || face > 255) {
+            throw new IllegalArgumentException("Invalid PlayerClick button, target, coordinates, or face");
+        }
+        byte[] packet = new byte[15];
+        packet[0] = 0x22;
+        packet[1] = (byte) button;
+        packet[2] = (byte) (pressed ? 0 : 1);
+        putU16(packet, 3, (int) (yaw * 65536.0 / (Math.PI * 2.0)));
+        putU16(packet, 5, (int) (pitch * 65536.0 / (Math.PI * 2.0)));
+        packet[7] = (byte) targetId;
+        putU16(packet, 8, x);
+        putU16(packet, 10, y);
+        putU16(packet, 12, z);
+        packet[14] = (byte) face;
+        send(packet);
     }
 
     void sendBlockChange(int x, int y, int z, boolean place, int block) throws IOException {

@@ -169,6 +169,7 @@ public final class Zephyr {
                 "held-block and hotbar packets have fixed sizes");
         check(ClassicClient.packetSize(0x2B) == 4, "two-way ping packets carry a 16-bit identifier");
         check(ClassicClient.packetSize(0x27) == 6, "TextColors packets carry RGBA and a format code");
+        check(ClassicClient.packetSize(0x22) == 15, "PlayerClick packets carry target and block-face data");
         byte[] classicChat = ClassicClient.buildChatPackets("hello", false)[0];
         check((classicChat[1] & 0xFF) == 0xFF,
                 "Classic chat identifies the client as entity 255");
@@ -251,23 +252,24 @@ public final class Zephyr {
                     writeTestString(identification, 2, "Test server");
                     writeTestString(identification, 66, "Loopback test");
                     out.write(identification);
-                    out.write(ClassicClient.buildCpeExtInfo("Test server", 3));
+                    out.write(ClassicClient.buildCpeExtInfo("Test server", 4));
                     out.write(ClassicClient.buildCpeExtEntry("ExtPlayerList", 2));
                     out.write(ClassicClient.buildCpeExtEntry("TwoWayPing", 1));
                     out.write(ClassicClient.buildCpeExtEntry("LongerMessages", 1));
+                    out.write(ClassicClient.buildCpeExtEntry("PlayerClick", 1));
                     out.flush();
 
                     byte[] extensionInfo = ClassicClient.readPacket(in);
                     if ((extensionInfo[0] & 0xFF) != 0x10
-                            || extensionInfo[65] != 0 || extensionInfo[66] != 11) {
+                            || extensionInfo[65] != 0 || extensionInfo[66] != 12) {
                         throw new IOException("Client advertised an incorrect CPE extension count");
                     }
                     String[] expectedExtensions = {
                         "ExtPlayerList", "EnvWeatherType", "HackControl", "BlockPermissions",
                         "EnvColors", "SelectionCuboid", "HeldBlock", "SetHotbar",
-                        "TwoWayPing", "LongerMessages", "TextColors"
+                        "TwoWayPing", "LongerMessages", "TextColors", "PlayerClick"
                     };
-                    int[] expectedVersions = {2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+                    int[] expectedVersions = {2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
                     for (int i = 0; i < expectedExtensions.length; i++) {
                         byte[] extensionEntry = ClassicClient.readPacket(in);
                         int version = (extensionEntry[65] & 0xFF) << 24
@@ -349,6 +351,17 @@ public final class Zephyr {
                             || (finalChat[0] & 0xFF) != 0x0D || finalChat[1] != 0
                             || !readTestString(finalChat, 2, 64).equals("x".repeat(6))) {
                         throw new IOException("LongerMessages chat packets were incorrectly framed");
+                    }
+
+                    byte[] clickPress = ClassicClient.readPacket(in);
+                    byte[] clickRelease = ClassicClient.readPacket(in);
+                    if ((clickPress[0] & 0xFF) != 0x22 || clickPress[1] != 1 || clickPress[2] != 0
+                            || readTestU16(clickPress, 3) != 16384 || readTestU16(clickPress, 5) != 8192
+                            || clickPress[7] != (byte) 255 || readTestU16(clickPress, 8) != 1
+                            || readTestU16(clickPress, 10) != 2 || readTestU16(clickPress, 12) != 3
+                            || clickPress[14] != 4 || (clickRelease[0] & 0xFF) != 0x22
+                            || clickRelease[1] != 1 || clickRelease[2] != 1) {
+                        throw new IOException("PlayerClick press/release packets were incorrectly encoded");
                     }
                 } catch (Throwable e) {
                     serverFailure.set(e);
@@ -433,6 +446,10 @@ public final class Zephyr {
                 check(map.length == 8 && map[0] == 0 && map[7] == 7,
                         "Classic connection negotiates CPE and decompresses a server map");
                 client.sendChat("x".repeat(70));
+                client.sendPlayerClick(1, true, Math.PI / 2, Math.PI / 4,
+                        255, 1, 2, 3, 4);
+                client.sendPlayerClick(1, false, Math.PI / 2, Math.PI / 4,
+                        255, 1, 2, 3, 4);
                 PlayerListEntry player = listedPlayer.get(5, TimeUnit.SECONDS);
                 check(player.id == 42 && player.name.equals("Player42")
                                 && player.listName.equals("Builder")
@@ -496,6 +513,10 @@ public final class Zephyr {
     private static void writeTestU16(byte[] packet, int offset, int value) {
         packet[offset] = (byte) (value >>> 8);
         packet[offset + 1] = (byte) value;
+    }
+
+    private static int readTestU16(byte[] packet, int offset) {
+        return (packet[offset] & 0xFF) << 8 | packet[offset + 1] & 0xFF;
     }
 
     private static String readTestString(byte[] packet, int offset, int length) {
@@ -624,6 +645,8 @@ public final class Zephyr {
                         handleMenuClick(e.getX(), e.getY());
                         return;
                     }
+                    int clickButton = playerClickButton(e.getButton());
+                    if (clickButton >= 0) sendPlayerClick(clickButton, true);
                     if (e.getButton() == MouseEvent.BUTTON1) editTarget(false);
                     if (e.getButton() == MouseEvent.BUTTON3) editTarget(true);
                     lastMouseX = e.getX();
@@ -631,6 +654,10 @@ public final class Zephyr {
                 }
 
                 @Override public void mouseReleased(MouseEvent e) {
+                    if (!paused) {
+                        int clickButton = playerClickButton(e.getButton());
+                        if (clickButton >= 0) sendPlayerClick(clickButton, false);
+                    }
                     lastMouseX = -1;
                     lastMouseY = -1;
                 }
@@ -958,9 +985,7 @@ public final class Zephyr {
                 status = "Wait for the server map before editing";
                 return;
             }
-            double eyeY = y + 1.62;
-            Hit hit = world.raycast(x, eyeY, z, Math.sin(yaw) * Math.cos(pitch),
-                    Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch), 7.0);
+            Hit hit = currentTarget();
             if (hit == null) return;
             int permissionBlock = place ? hotbarBlockIds[selected]
                     : world.get(hit.x, hit.y, hit.z).classicId();
@@ -979,6 +1004,71 @@ public final class Zephyr {
             } else {
                 updateBlock(hit.x, hit.y, hit.z, hotbar[selected], false);
             }
+        }
+
+        private Hit currentTarget() {
+            return world.raycast(x, y + 1.62, z, Math.sin(yaw) * Math.cos(pitch),
+                    Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch), 7.0);
+        }
+
+        private void sendPlayerClick(int button, boolean pressed) {
+            if (client == null) return;
+            Hit hit = currentTarget();
+            int face = hit == null ? 255 : targetFace(hit);
+            int targetId = targetEntityId();
+            try {
+                client.sendPlayerClick(button, pressed, yaw, pitch, targetId,
+                        hit == null ? 0 : hit.x, hit == null ? 0 : hit.y,
+                        hit == null ? 0 : hit.z, face);
+            } catch (IOException | IllegalArgumentException e) {
+                status = "Player click update failed: " + e.getMessage();
+            }
+        }
+
+        private int targetEntityId() {
+            double directionX = Math.sin(yaw) * Math.cos(pitch);
+            double directionY = Math.sin(pitch);
+            double directionZ = Math.cos(yaw) * Math.cos(pitch);
+            double eyeY = y + 1.62;
+            double closestDistance = 7.0;
+            int closestId = 255;
+            for (PlayerState player : players.values()) {
+                double dx = player.x - x;
+                double dy = player.y + 0.9 - eyeY;
+                double dz = player.z - z;
+                double distance = dx * directionX + dy * directionY + dz * directionZ;
+                if (distance < 0 || distance > closestDistance) continue;
+                double missX = dx - directionX * distance;
+                double missY = dy - directionY * distance;
+                double missZ = dz - directionZ * distance;
+                if (missX * missX + missY * missY + missZ * missZ < 0.45 * 0.45) {
+                    closestDistance = distance;
+                    closestId = player.id;
+                }
+            }
+            return closestId;
+        }
+
+        private static int targetFace(Hit hit) {
+            int dx = hit.previous.x - hit.x;
+            int dy = hit.previous.y - hit.y;
+            int dz = hit.previous.z - hit.z;
+            if (dx > 0) return 0;
+            if (dx < 0) return 1;
+            if (dy > 0) return 2;
+            if (dy < 0) return 3;
+            if (dz > 0) return 4;
+            if (dz < 0) return 5;
+            return 255;
+        }
+
+        private static int playerClickButton(int button) {
+            return switch (button) {
+                case MouseEvent.BUTTON1 -> 0;
+                case MouseEvent.BUTTON3 -> 1;
+                case MouseEvent.BUTTON2 -> 2;
+                default -> -1;
+            };
         }
 
         private void updateBlock(int bx, int by, int bz, Block block, boolean place) {
